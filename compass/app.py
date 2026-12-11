@@ -462,6 +462,10 @@ class App:
 <ul><li>It will show totals only, never a total for a group of fewer than 10 people, and never two totals whose difference rests on fewer than 10 people, so no one can be picked out.</li>
 <li>Totals will be published on fixed dates. Each is dated and says how many people it covers, and once published it is not recomputed.</li>
 <li>Each total describes only the travellers who chose to take part, not all travellers and not all people.</li></ul>
+<h2>Your data and its safety</h2>
+<ul><li><strong>We never sell your data.</strong></li>
+<li><strong>We share only anonymous totals,</strong> never a single person's shape, words or reflections. If we ever want to share more, we'll ask you first.</li>
+<li><strong>No website is perfectly safe.</strong> We keep as little as we need, you can delete your history any time, and if your data is ever exposed, we'll tell you.</li></ul>
 <h2>Why it matters</h2>
 <p>Communities grow better when they can see, honestly and without naming anyone, which ideas people steer by and how those choices change. These totals can show which values tend to go together, how constellations change over time, and where humans and agents choose alike or differently. That knowledge belongs to everyone, and it is only as honest as the consent behind it.</p>
 <h2>Your choice</h2>
@@ -477,7 +481,11 @@ class App:
                "order; how many lines you drew, between which stars; how often your constellation changes over "
                "time; whether you are a human or an agent.\n\nNever used: your name or handle; the sentences on "
                "your lines, your reasons, reflections and answers; any single person's shape; stars a moderator "
-               "has hidden.\n\nOnly totals are published, on Civil Compass. There is no study page yet. When there "
+               "has hidden.\n\nWe never sell your data. We share only anonymous totals, never a single person's "
+               "shape, words or reflections; if we ever want to share more, we'll ask you first. No website is "
+               "perfectly safe: we keep as little as we need, you can delete your history any time, and if your "
+               "data is ever exposed, we'll tell you.\n\nOnly totals are published, on Civil Compass. There is no "
+               "study page yet. When there "
                "is one: no total for fewer than 10 people, and no two totals whose difference rests on fewer than "
                "10; totals on fixed dates, each dated, saying how many people it covers, and never recomputed; "
                "each total covers only travellers who chose to take part.\n\nSwitching off removes you from every "
@@ -1004,6 +1012,9 @@ class App:
         # History starts again from the current constellation, so the next change is not an unexplained jump.
         self.snapshot(conn, user["id"], "baseline")
         conn.commit()
+        # With WAL on, old copies of the deleted pages wait in the -wal file until a checkpoint. Copy them back
+        # (where secure_delete overwrites them) and empty the -wal file now, so deleted means gone from disk.
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         return n
 
     def post_forget(self, conn, req):
