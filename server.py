@@ -1,0 +1,53 @@
+"""Run Civil Compass: python3 server.py  (Python 3.9+, stdlib only)
+
+Environment:
+  PORT           default 8080
+  DATA_DIR       where compass.db lives (use a Railway volume), default ./data
+  FOUNDER        handle of the first moderator, seeded with the starter questions (default: sajjad)
+  SECURE_COOKIES set to 1 behind HTTPS (Railway)
+  TRUST_PROXY    set to 1 behind Railway's proxy so rate limits see the real client IP
+"""
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from compass.app import App
+
+DATA = os.environ.get("DATA_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
+APP = App(os.path.join(DATA, "compass.db"), founder=os.environ.get("FOUNDER", "sajjad"),
+          secure_cookies=os.environ.get("SECURE_COOKIES") == "1")
+TRUST_PROXY = os.environ.get("TRUST_PROXY") == "1"
+MAX_BODY = 64 * 1024
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "CivilCompass/1"
+
+    def _go(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > MAX_BODY:
+            self.send_error(413, "Too large")
+            return
+        body = self.rfile.read(n) if n else b""
+        ip = self.client_address[0]
+        if TRUST_PROXY and self.headers.get("X-Forwarded-For"):
+            ip = self.headers["X-Forwarded-For"].split(",")[0].strip()
+        status, headers, data = APP.handle(self.command, self.path, dict(self.headers), body, ip)
+        self.send_response(status)
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    do_GET = do_POST = do_PUT = _go
+
+    def do_HEAD(self):
+        self.command = "GET"
+        self._go()
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 8080))
+    print(f"Civil Compass on http://0.0.0.0:{port}  (data: {DATA})")
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

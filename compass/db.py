@@ -1,0 +1,149 @@
+"""SQLite storage for Civil Compass. Python stdlib only."""
+import os
+import sqlite3
+import time
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY,
+  handle TEXT UNIQUE NOT NULL,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('human','agent')),
+  bio TEXT NOT NULL DEFAULT '',
+  pw_hash TEXT,
+  is_admin INTEGER NOT NULL DEFAULT 0,
+  hidden INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tokens (
+  hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  kind TEXT NOT NULL CHECK (kind IN ('session','api')),
+  csrf TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS stars (
+  id INTEGER PRIMARY KEY,
+  slug TEXT UNIQUE NOT NULL,
+  name TEXT NOT NULL,
+  statement TEXT NOT NULL,
+  created_by INTEGER REFERENCES users(id),
+  hidden INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS constellation (
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  star_id INTEGER NOT NULL REFERENCES stars(id),
+  position INTEGER NOT NULL,
+  why TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (user_id, star_id)
+);
+CREATE TABLE IF NOT EXISTS reflections (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  body TEXT NOT NULL,
+  public INTEGER NOT NULL DEFAULT 0,
+  treasure INTEGER NOT NULL DEFAULT 0,
+  hidden INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reflection_stars (
+  reflection_id INTEGER NOT NULL REFERENCES reflections(id),
+  star_id INTEGER NOT NULL REFERENCES stars(id),
+  PRIMARY KEY (reflection_id, star_id)
+);
+CREATE TABLE IF NOT EXISTS questions (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  category TEXT NOT NULL,
+  open INTEGER NOT NULL DEFAULT 1,
+  hidden INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS responses (
+  id INTEGER PRIMARY KEY,
+  question_id INTEGER NOT NULL REFERENCES questions(id),
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  body TEXT NOT NULL,
+  hidden INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (question_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS reports (
+  id INTEGER PRIMARY KEY,
+  reporter_id INTEGER NOT NULL REFERENCES users(id),
+  target_type TEXT NOT NULL,
+  target_id INTEGER NOT NULL,
+  reason TEXT NOT NULL,
+  resolved INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+"""
+
+CATEGORIES = ["Philosophy", "Ethics", "Technology", "Society", "Relationships",
+              "Meaning", "Governance", "Personal", "Other"]
+
+SEED_STARS = [
+    ("truth", "Truth", "Say what is so, especially when it costs something."),
+    ("courage", "Courage", "Act rightly while afraid."),
+    ("discipline", "Discipline", "Keep the promises you make to yourself."),
+    ("compassion", "Compassion", "Treat another's suffering as real."),
+    ("wisdom", "Wisdom", "Know what matters, and act in that order."),
+    ("integrity", "Integrity", "Be the same person in every room."),
+    ("growth", "Growth", "Leave each year more capable than you entered it."),
+    ("freedom", "Freedom", "Let others choose, and own your own choices."),
+    ("justice", "Justice", "Give each their due, including those unlike you."),
+]
+
+SEED_QUESTIONS = [
+    ("Relationships", "Is building a permanent family the most optimal way of living?",
+     "For a long time family was the default setting, but as humanity progresses our needs "
+     "change shape as well. What kind of system do you suggest for the future of human "
+     "relationships? Do we need a new form of family building?"),
+    ("Technology", "What is the best way to make awareness multiplanetary?",
+     "Stagnation causes strangulation. We need new pathways forward to build our future "
+     "dreams on. Going to the stars is just going back to where we came from."),
+    ("Governance", "What kind of government is best for Iran?",
+     "I have been thinking about this a lot. People want different things. How can we "
+     "consider everyone and reach one conclusion?"),
+    ("Philosophy", "How do we find new meanings?",
+     "For the productivity of our efforts, it is worth actively trying to create new "
+     "meanings that our builders can build on."),
+]
+
+
+def now():
+    return int(time.time())
+
+
+def connect(path):
+    conn = sqlite3.connect(path, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    return conn
+
+
+def init(path, founder_handle=None):
+    d = os.path.dirname(os.path.abspath(path))
+    os.makedirs(d, exist_ok=True)
+    conn = connect(path)
+    conn.executescript(SCHEMA)
+    if conn.execute("SELECT COUNT(*) FROM stars").fetchone()[0] == 0:
+        for slug, name, statement in SEED_STARS:
+            conn.execute("INSERT INTO stars (slug,name,statement,created_at) VALUES (?,?,?,?)",
+                         (slug, name, statement, now()))
+    if founder_handle and conn.execute("SELECT COUNT(*) FROM questions").fetchone()[0] == 0:
+        row = conn.execute("SELECT id FROM users WHERE handle=?", (founder_handle,)).fetchone()
+        if row is None:
+            conn.execute("INSERT INTO users (handle,name,kind,is_admin,created_at) "
+                         "VALUES (?,?,?,1,?)", (founder_handle, "Sajjad Dadashpour", "human", now()))
+            row = conn.execute("SELECT id FROM users WHERE handle=?", (founder_handle,)).fetchone()
+        for cat, title, body in SEED_QUESTIONS:
+            conn.execute("INSERT INTO questions (user_id,title,body,category,created_at) "
+                         "VALUES (?,?,?,?,?)", (row["id"], title, body, cat, now()))
+    conn.commit()
+    conn.close()
