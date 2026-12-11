@@ -129,7 +129,7 @@ NOTICE_REMOVED = "because it contained personal data."
 NOTICE_EDIT_TRIGGER = """CREATE TRIGGER IF NOT EXISTS notices_only_redaction BEFORE UPDATE ON notices
 WHEN NOT (OLD.redacted_at IS NULL AND NEW.redacted_at IS NOT NULL AND NEW.redacted_by IS NOT NULL
           AND NEW.id = OLD.id AND NEW.created_at = OLD.created_at AND NEW.author_id = OLD.author_id
-          AND NEW.body LIKE 'Removed on % because it contained personal data.'
+          AND NEW.body GLOB 'Removed on [0-9][0-9] [A-Z][a-z][a-z] [0-9][0-9][0-9][0-9], [0-9][0-9]:[0-9][0-9] UTC because it contained personal data.'
           AND NEW.title IN (OLD.title, 'Removed notice') AND NEW.happened IN (OLD.happened, ''))
 BEGIN SELECT RAISE(ABORT, 'notices cannot be edited; post a correction as a new notice'); END"""
 
@@ -176,6 +176,8 @@ def connect(path):
     conn.execute("PRAGMA journal_mode = WAL")
     # Deleted rows (for example a traveller's deleted history) are overwritten, not left in free pages.
     conn.execute("PRAGMA secure_delete = ON")
+    # So INSERT OR REPLACE on notices fires the no-delete trigger instead of rewriting a row around it.
+    conn.execute("PRAGMA recursive_triggers = ON")
     return conn
 
 
@@ -197,6 +199,7 @@ def init(path, founder_handle=None, founder_name="Civil Compass"):
     # A notice can't be edited, with one exception: blanking it once because it leaked personal data. The row keeps
     # its id, date and author, and records who blanked it and when.
     conn.execute("DROP TRIGGER IF EXISTS notices_no_edit")
+    conn.execute("DROP TRIGGER IF EXISTS notices_only_redaction")  # always the current rule
     conn.execute(NOTICE_EDIT_TRIGGER)
     ccols = {r[1] for r in conn.execute("PRAGMA table_info(constellation)")}
     for col in ("x", "y"):  # databases created before v1.2: personal star places

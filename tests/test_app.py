@@ -613,6 +613,11 @@ class T(unittest.TestCase):
         self.assertIn("Removed notice", page)
         self.assertRegex(page, r"Removed on \d\d \w{3} \d{4}, \d\d:\d\d UTC because it contained personal data\.")
         self.assertIn("by @ana, a moderator", page)  # the author and posting date stay
+        self.assertRegex(page, r"Blanked \d\d \w{3} \d{4}, \d\d:\d\d UTC by @sajjad")
+        self.assertIn("Blanked ", Client(self.app).get("/notices.txt")[2])
+        n = Client(self.app).api("GET", "/api/notices")[1]["notices"][0]
+        self.assertEqual((n["redacted"], n["redacted_by"], n["title"]), (True, "sajjad", "Removed notice"))
+        self.assertIn("redacted_at", n)
         row = sqlite3.connect(self.app.db_path).execute(
             "SELECT redacted_at, redacted_by FROM notices WHERE id=?", (nid,)).fetchone()
         self.assertTrue(row[0] and row[1])
@@ -626,8 +631,12 @@ class T(unittest.TestCase):
         try:
             owner = self.owner()
             nid = self.post_leaky_notice(owner)
-            owner.post(f"/notices/{nid}/redact", {"sure": "1"})
-            self.assertIn("A notice that leaks a name", Client(self.app).get("/notices")[2])
+            self.assertIn('name="title_too" value="1" checked', owner.get("/notices")[2])  # replaced unless unticked
+            self.assertIn("stay public", owner.get("/notices")[2])
+            owner.post(f"/notices/{nid}/redact", {"sure": "1"})  # the owner unticked the title box
+            page = Client(self.app).get("/notices")[2]
+            self.assertIn("A notice that leaks a name", page)
+            self.assertIn(" by @sajjad", page)
             for suffix in ("", "-wal"):
                 if os.path.exists(self.app.db_path + suffix):
                     with open(self.app.db_path + suffix, "rb") as fh:
@@ -640,20 +649,28 @@ class T(unittest.TestCase):
         owner = self.owner()
         nid = self.post_leaky_notice(owner)
         con = sqlite3.connect(self.app.db_path)
-        for sql in ("UPDATE notices SET body='Removed on 1 Jan 2027 because it contained personal data.'",  # no who/when
+        for sql in ("UPDATE notices SET body='Removed on 01 Jan 2027, 00:00 UTC because it contained personal data.'",  # no who/when
+                    "UPDATE notices SET redacted_at=1, redacted_by=1, "
+                    "body='Removed on anything at all because it contained personal data.'",
                     "UPDATE notices SET body='quietly changed', redacted_at=1, redacted_by=1",
                     "UPDATE notices SET title='A new title', redacted_at=1, redacted_by=1, "
-                    "body='Removed on 1 Jan 2027 because it contained personal data.'",
+                    "body='Removed on 01 Jan 2027, 00:00 UTC because it contained personal data.'",
                     "UPDATE notices SET created_at=1, redacted_at=1, redacted_by=1, "
-                    "body='Removed on 1 Jan 2027 because it contained personal data.'"):
+                    "body='Removed on 01 Jan 2027, 00:00 UTC because it contained personal data.'"):
             with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be edited"):
                 con.execute(sql)
         con.execute("UPDATE notices SET redacted_at=1, redacted_by=1, "
-                    "body='Removed on 1 Jan 2027 because it contained personal data.' WHERE id=?", (nid,))
+                    "body='Removed on 01 Jan 2027, 00:00 UTC because it contained personal data.' WHERE id=?", (nid,))
         con.commit()
         with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be edited"):
             con.execute("UPDATE notices SET redacted_at=2, redacted_by=1, "
-                        "body='Removed on 2 Jan 2027 because it contained personal data.'")
+                        "body='Removed on 02 Jan 2027, 00:00 UTC because it contained personal data.'")
+        con.close()
+        from compass import db as cdb
+        con = cdb.connect(self.app.db_path)  # the app's own connection settings
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be removed"):
+            con.execute("INSERT OR REPLACE INTO notices (id, title, body, author_id, created_at) "
+                        "VALUES (?, 'Swapped in', 'A different body entirely', 1, 1)", (nid,))
         con.close()
 
     def test_a_notice_title_is_kept_on_one_line(self):
