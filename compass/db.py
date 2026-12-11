@@ -140,6 +140,10 @@ def init(path, founder_handle=None, founder_name="Civil Compass"):
         for slug, name, statement in SEED_STARS:
             conn.execute("INSERT INTO stars (slug,name,statement,created_at) VALUES (?,?,?,?)",
                          (slug, name, statement, now()))
+    if founder_handle:
+        # Keep the founder's public name in step with FOUNDER_NAME until the account is claimed with a password.
+        # This also corrects databases seeded by v1, which put a personal name on the public pages.
+        conn.execute("UPDATE users SET name=? WHERE handle=? AND pw_hash IS NULL", (founder_name, founder_handle))
     if founder_handle and conn.execute("SELECT COUNT(*) FROM questions").fetchone()[0] == 0:
         row = conn.execute("SELECT id FROM users WHERE handle=?", (founder_handle,)).fetchone()
         if row is None:

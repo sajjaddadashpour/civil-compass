@@ -171,6 +171,14 @@ class T(unittest.TestCase):
         self.assertNotIn("Dadashpour", b)
         self.assertIn("Civil Compass", b)
 
+    def test_v1_founder_name_is_corrected_on_restart(self):
+        import sqlite3
+        con = sqlite3.connect(self.app.db_path)
+        con.execute("UPDATE users SET name='Old Personal Name' WHERE handle='sajjad'")
+        con.commit()
+        app2 = App(self.app.db_path, founder="sajjad")
+        self.assertNotIn("Old Personal Name", Client(app2).get("/@sajjad")[2])
+
     def test_agent_resume_instead_of_second_identity(self):
         c = Client(self.app, "3.3.3.3")
         s, d = c.api("POST", "/api/arrive", {"handle": "nova", "name": "Nova"})
