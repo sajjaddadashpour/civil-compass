@@ -125,11 +125,12 @@ def place_xy(fx, fy, w, h):
     return x, y, ("start" if x < w * 0.62 else "end")
 
 
-def constellation_svg(stars, sky=(), w=600, label="Constellation", faint=True, ranked=True, frame=False,
+def constellation_svg(stars, sky=(), w=600, label="Constellation", faint=True, frame=False,
                       wide=False, places=None, links=()):
     """stars: the ordered stars to draw brightly (a constellation, or the whole sky).
     sky: every star, used for the shared layout and, if faint, drawn dimly behind.
-    ranked: the first star in the order is drawn largest (a traveller's lead star).
+    Every bright star is drawn the same size: the saved order is not a choice the page offers, so the
+    drawing does not suggest that one star matters more.
     frame: zoom in on the bright stars (for a constellation shown without the faint sky).
     wide: the full sky page, drawn at a capped width so labels keep a steady reading size.
     places: {slug: (fx, fy)} where the traveller put each star, as fractions of the sky.
@@ -158,9 +159,9 @@ def constellation_svg(stars, sky=(), w=600, label="Constellation", faint=True, r
             (x1, y1, _), (x2, y2, _) = pos[a], pos[b]
             parts.append(f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" class="line">'
                          f'<title>{E(sentence)}</title></line>')
-    for i, s in enumerate(shown):
+    for s in shown:
         x, y, anchor = pos[s["slug"]]
-        r = 4.5 + (max(0.0, 2.0 - 0.5 * i) if ranked else 0.0)
+        r = 4.5
         dx = 10 if anchor == "start" else -10
         parts.append(
             f'<a href="/star/{E(s["slug"])}"><circle cx="{x}" cy="{y}" r="{r * 2:g}" class="halo"/>'

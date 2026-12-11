@@ -236,7 +236,7 @@ class T(unittest.TestCase):
         sky = [{"id": i, "slug": f"idea-{i}", "name": f"Idea {i}"} for i in range(14)]
         svg = constellation_svg(sky[:5], sky)
         self.assertNotIn("<line", svg)
-        self.assertIn('r="6.5"', svg)  # the lead star is drawn largest
+        self.assertEqual(set(re.findall(r'r="([\d.]+)" class="star"', svg)), {"4.5"})  # no star ranked above another
         svg = constellation_svg(sky[:3], sky, links=[("idea-0", "idea-1", "They go together."),
                                                     ("idea-0", "idea-9", "Not one of mine.")])
         self.assertEqual(svg.count("<line"), 1)  # only lines between the traveller's own stars
@@ -246,7 +246,7 @@ class T(unittest.TestCase):
         from compass.render import constellation_svg
         sky = [{"id": i, "slug": f"idea-{i}", "name": f"Idea {i}"} for i in range(5)]
         svg = constellation_svg(sky[:2], sky, places={"idea-1": (0.5, 0.25)})
-        self.assertIn('cx="300.0" cy="85.0" r="6" class="star"', svg)
+        self.assertIn('cx="300.0" cy="85.0" r="4.5" class="star"', svg)
 
     def place(self, c, star, spot):
         return c.post("/compass/place", {"star": star, "spot": spot})
@@ -291,6 +291,7 @@ class T(unittest.TestCase):
         pub = Client(self.app).get("/@ana")[2]
         self.assertIn("Truth needs courage to be said.", pub)
         self.assertEqual(pub.count('class="line"'), 1)
+        self.assertEqual(set(re.findall(r'r="([\d.]+)" class="star"', pub)), {"4.5"})  # all stars one size
         self.assertIn("Truth and Courage: Truth needs courage to be said.", Client(self.app).get("/@ana.txt")[2])
         # Drawing the same pair again, either way round, changes its sentence.
         c.post("/compass/line", {"a": "courage", "b": "truth", "sentence": "Courage makes truth possible."})

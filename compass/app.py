@@ -421,7 +421,7 @@ class App:
 <label>One sentence<input name="statement" required maxlength="200" placeholder="Let good things take the time they take." dir="auto"></label>
 <button class="btn">Add to the sky</button></form></section>"""
         body = (f'<h1>The sky</h1><p class="lead">Every star is an idea someone wanted to steer by.</p>'
-                f'{constellation_svg(stars, stars, label="All stars", ranked=False, wide=True)}'
+                f'{constellation_svg(stars, stars, label="All stars", wide=True)}'
                 f'<ul class="stars">{items}</ul>{form}')
         txt = "Ideas in the shared sky:\n\n" + "".join(
             f"- {s['name']} (/star/{s['slug']}.txt): {s['statement']} [{s['n']} travellers]\n" for s in stars)
@@ -635,7 +635,7 @@ class App:
         else:
             shape = drawing
         body = f"""<h1>My compass</h1>
-<p class="lead">Choose up to {MAX_STARS} stars. Put the one you steer by most first: it is drawn largest. Then place each star where it belongs for you, and draw the lines you see between them. Your stars, their places and your lines appear on your public page.</p>
+<p class="lead">Choose up to {MAX_STARS} stars. Then place each star where it belongs for you, and draw the lines you see between them. Your stars, their places and your lines appear on your public page.</p>
 {shape}
 <section class="card"><h2>Stars</h2>
 <form method="post" action="/compass" class="stack">{csrf}
