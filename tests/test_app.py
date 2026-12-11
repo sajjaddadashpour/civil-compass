@@ -667,7 +667,15 @@ class T(unittest.TestCase):
                 ("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(created - 60), created - 60, me)),  # before posting
                 ("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(at), at, nobody)),  # not a moderator
                 ("UPDATE notices SET title='A new title', body=?, redacted_at=?, redacted_by=?", (body(at), at, me)),
-                ("UPDATE notices SET created_at=1, body=?, redacted_at=?, redacted_by=?", (body(at), at, me))):
+                ("UPDATE notices SET created_at=1, body=?, redacted_at=?, redacted_by=?", (body(at), at, me)),
+                # values strftime can't read must not make the check NULL and let free text through
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", (10 ** 18, me)),
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", (253402300800, me)),
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", (9223372036854775807, me)),
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", ("x", me)),
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", ("2026-12-11", me)),
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", (float("inf"), me)),
+                ("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(at), at + 0.5, me))):
             with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be edited"):
                 con.execute(sql, args)
         con.execute("UPDATE notices SET body=?, redacted_at=?, redacted_by=? WHERE id=?", (body(at), at, me, nid))
@@ -686,19 +694,24 @@ class T(unittest.TestCase):
         con.close()
 
     def test_notice_dates_use_english_months_whatever_the_locale(self):
-        import locale
+        from unittest import mock
         from compass.render import notice_date
         self.assertEqual(notice_date(0), "01 Jan 1970, 00:00 UTC")
-        before = locale.setlocale(locale.LC_TIME)
-        try:
-            for name in ("de_DE.UTF-8", "fr_FR.UTF-8", "fa_IR.UTF-8"):
-                try:
-                    locale.setlocale(locale.LC_TIME, name)
-                except locale.Error:
-                    continue
-                self.assertEqual(notice_date(0), "01 Jan 1970, 00:00 UTC", name)
-        finally:
-            locale.setlocale(locale.LC_TIME, before)
+        self.assertEqual(notice_date(253402300799), "31 Dec 9999, 23:59 UTC")
+        # time.strftime follows the locale (%b); notice_date must not use it at all
+        with mock.patch("time.strftime", side_effect=AssertionError("locale-dependent")):
+            self.assertEqual(notice_date(1781222400), "12 Jun 2026, 00:00 UTC")
+
+    def test_the_notice_triggers_are_swapped_in_one_transaction(self):
+        import sqlite3
+        from unittest import mock
+        from compass import db as cdb
+        with mock.patch.object(cdb, "NOTICE_REPLACE_TRIGGER", "CREATE TRIGGER broken"):
+            with self.assertRaises(sqlite3.Error):
+                cdb.init(self.app.db_path)
+        names = {r[0] for r in sqlite3.connect(self.app.db_path).execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='notices'")}
+        self.assertEqual(names, {"notices_no_delete", "notices_only_redaction", "notices_no_replace"})
 
     def test_blanking_a_notice_id_too_large_for_the_database_is_not_found(self):
         owner = self.owner()

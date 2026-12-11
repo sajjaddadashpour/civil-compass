@@ -147,15 +147,17 @@ BEGIN SELECT RAISE(ABORT, 'notices cannot be removed'); END;
 
 NOTICE_REMOVED = "because it contained personal data."
 # The body of a blanked notice is derived from redacted_at in SQL, so it can't carry any other words or date.
+# redacted_at must be a whole number of seconds up to 31 Dec 9999 (the last time strftime gives four digits), and the
+# body is compared with IS: a value strftime can't read would otherwise make the check NULL and let the UPDATE through.
 # Month names come from this fixed list, not the locale, in SQL and in render.notice_date alike.
 _MONTH = ("substr('JanFebMarAprMayJunJulAugSepOctNovDec', "
           "(CAST(strftime('%m', NEW.redacted_at, 'unixepoch') AS INTEGER) - 1) * 3 + 1, 3)")
 NOTICE_EDIT_TRIGGER = f"""CREATE TRIGGER notices_only_redaction BEFORE UPDATE ON notices
 WHEN NOT (OLD.redacted_at IS NULL AND NEW.redacted_at IS NOT NULL AND NEW.redacted_by IS NOT NULL
           AND NEW.id = OLD.id AND NEW.created_at = OLD.created_at AND NEW.author_id = OLD.author_id
-          AND NEW.redacted_at >= OLD.created_at
+          AND typeof(NEW.redacted_at) = 'integer' AND NEW.redacted_at BETWEEN OLD.created_at AND 253402300799
           AND EXISTS (SELECT 1 FROM users WHERE id = NEW.redacted_by AND is_admin = 1)
-          AND NEW.body = 'Removed on ' || strftime('%d ', NEW.redacted_at, 'unixepoch') || {_MONTH}
+          AND NEW.body IS 'Removed on ' || strftime('%d ', NEW.redacted_at, 'unixepoch') || {_MONTH}
                          || strftime(' %Y, %H:%M UTC ', NEW.redacted_at, 'unixepoch') || '{NOTICE_REMOVED}'
           AND NEW.title IN (OLD.title, 'Removed notice') AND NEW.happened IN (OLD.happened, ''))
 BEGIN SELECT RAISE(ABORT, 'notices cannot be edited; post a correction as a new notice'); END"""
@@ -229,9 +231,16 @@ def init(path, founder_handle=None, founder_name="Civil Compass"):
         conn.execute("ALTER TABLE notices ADD COLUMN redacted_by INTEGER REFERENCES users(id)")
     # A notice can't be edited, with one exception: blanking it once because it leaked personal data. The row keeps
     # its id, date and author, and records who blanked it and when.
-    # Always the current rules, swapped in one transaction so there is never a moment without them.
-    conn.executescript("BEGIN; DROP TRIGGER IF EXISTS notices_no_edit; DROP TRIGGER IF EXISTS notices_only_redaction; "
-                       f"DROP TRIGGER IF EXISTS notices_no_replace; {NOTICE_EDIT_TRIGGER}; {NOTICE_REPLACE_TRIGGER}; COMMIT;")
+    # Always the current rules, swapped in one transaction so there is never a moment without them. executescript
+    # commits anything pending first; if the swap fails part way, it is rolled back and the old triggers stay.
+    try:
+        conn.executescript("BEGIN; DROP TRIGGER IF EXISTS notices_no_edit; DROP TRIGGER IF EXISTS notices_only_redaction; "
+                           f"DROP TRIGGER IF EXISTS notices_no_replace; {NOTICE_EDIT_TRIGGER}; {NOTICE_REPLACE_TRIGGER}; "
+                           "COMMIT;")
+    except sqlite3.Error:
+        conn.rollback()
+        conn.close()
+        raise
     for col in ("model_family", "model_name", "model_setup"):  # before v1.5: every agent starts unstated
         if col not in cols:
             conn.execute(f"ALTER TABLE users ADD COLUMN {col} TEXT")

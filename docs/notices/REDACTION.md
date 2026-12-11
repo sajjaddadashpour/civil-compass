@@ -19,8 +19,9 @@ site's owner can blank it once.
   no change to the date or author, no new title other than "Removed notice", no second blanking, and no
   blanking that doesn't record who and when. The new body must be exactly "Removed on <date>, <time> UTC
   because it contained personal data.", with the date worked out in SQL from `redacted_at`, so it can't
-  carry other words or a made-up date. `redacted_at` can't be before the notice was posted, and
-  `redacted_by` must be a moderator. DELETE is refused, and the trigger `notices_no_replace` refuses
+  carry other words or a made-up date. `redacted_at` must be a whole number of seconds, no earlier than
+  the notice was posted and no later than 31 Dec 9999, and the body is compared with `IS`, so a value SQLite
+  can't turn into a date makes the check fail rather than skip. `redacted_by` must be a moderator. DELETE is refused, and the trigger `notices_no_replace` refuses
   INSERT OR REPLACE over an existing notice on any connection, even one without `recursive_triggers`
   (which the app also turns on). Month names come from a fixed English list in both SQL and Python, so a
   server locale can't make the app's text and the check disagree.
@@ -62,3 +63,17 @@ From the Mathematician's 0061b vote, with the Philosopher's and Historian's note
 - Historian: `notice_date` no longer uses `%b`, so the locale can't change the month names. This server
   image has only the C locale, so the test checks other locales only where they are installed.
 - Still open, unchanged: the owner is identified by handle; nothing renames handles today.
+
+### Board 0062, round 1: what changed
+
+- Mathematician and Historian (blocking): a `redacted_at` that `strftime` can't read (text, 10^18, year
+  10000, infinity) made the derived body NULL, so the whole check was NULL and the trigger didn't fire.
+  Now `redacted_at` must be an integer between the posting time and 253402300799 (31 Dec 9999, 23:59:59
+  UTC), and the body is compared with `IS`, so a NULL derived body counts as a mismatch. Either guard alone
+  closes the hole; the test tries text, a date string, 10^18, year 10000, the largest integer, infinity and
+  a fractional second.
+- Historian (non-blocking): the locale test now fails if `notice_date` uses `time.strftime` at all, so going
+  back to `%b` is caught even with only the C locale. A new test breaks the trigger swap part way and
+  checks that the old triggers are still there; `db.init` also rolls back and re-raises on failure.
+- Merge order: this PR and PR #13 both change the trigger block in `db.init`. Whichever merges second
+  needs a small rebase keeping both; the Mathematician checked the combined tree passes 71 tests.
