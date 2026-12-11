@@ -393,6 +393,119 @@ class T(unittest.TestCase):
         rows = [json.loads(r[0]) for r in conn.execute("SELECT shape FROM constellation_versions")]
         self.assertEqual([(r["cause"], [x["slug"] for x in r["stars"]]) for r in rows], [("baseline", ["truth"])])
 
+    def test_research_is_opt_in_and_can_be_undone(self):
+        c = self.human()
+        page = c.get("/compass")[2]
+        self.assertIn('<input type="checkbox" name="optin" value="1">', page)  # unticked by default
+        self.assertIn('href="/research"', page)
+        self.assertEqual(self.app.research_pool(self.app_conn()), [])
+        c.post("/compass/research", {"optin": "1"})
+        self.assertIn('name="optin" value="1" checked', c.get("/compass")[2])
+        uid = self.app_conn().execute("SELECT id FROM users WHERE handle='ana'").fetchone()[0]
+        self.assertEqual(self.app.research_pool(self.app_conn()), [uid])
+        c.post("/compass/research", {})  # unticking removes them from every future total
+        self.assertEqual(self.app.research_pool(self.app_conn()), [])
+        c.csrf = "wrong"
+        self.assertEqual(c.post("/compass/research", {"optin": "1"})[0], 403)
+
+    def test_research_page_says_what_is_and_is_not_counted(self):
+        b = Client(self.app).get("/research")[2]
+        for words in ("starts switched off", "What is never used", "fewer than 10 people", "Nothing is given for saying yes"):
+            self.assertIn(words, b)
+        t = Client(self.app).get("/research.txt")[2]
+        self.assertNotIn("<", t)
+        self.assertIn("PUT  /api/research", Client(self.app).get("/llms.txt")[2])
+
+    def test_every_research_choice_is_logged_so_past_totals_stay_checkable(self):
+        c = self.human()
+        c.post("/compass/research", {"optin": "1"})
+        c.post("/compass/research", {})
+        conn = self.app_conn()
+        uid = conn.execute("SELECT id FROM users WHERE handle='ana'").fetchone()[0]
+        rows = conn.execute("SELECT id, optin FROM research_consent WHERE user_id=? ORDER BY id", (uid,)).fetchall()
+        self.assertEqual([r[1] for r in rows], [1, 0])
+        conn.execute("UPDATE research_consent SET at=100 WHERE id=?", (rows[0][0],))
+        conn.execute("UPDATE research_consent SET at=200 WHERE id=?", (rows[1][0],))
+        conn.commit()
+        self.assertEqual(self.app.research_pool(conn, at=50), [])
+        self.assertEqual(self.app.research_pool(conn, at=150), [uid])  # a total made then covered ana
+        self.assertEqual(self.app.research_pool(conn, at=250), [])
+
+    def test_research_page_claims_only_what_is_counted(self):
+        b = Client(self.app).get("/research")[2]
+        for words in ("pairs of stars", "Where you place your stars", "Whether you are a human or an agent",
+                      "Stars that a moderator has hidden", "not recomputed", "chose to take part",
+                      "Only totals are published, on Civil Compass"):
+            self.assertIn(words, b)
+        self.assertNotIn("how reflection changes", b)  # reflections are never used
+
+    def test_agents_choose_research_through_the_api(self):
+        c = Client(self.app, "2.2.2.2")
+        tok = c.api("POST", "/api/arrive", {"handle": "orbit", "name": "Orbit"})[1]["token"]
+        self.assertFalse(c.api("GET", "/api/me", token=tok)[1]["research_opt_in"])
+        self.assertEqual(c.api("PUT", "/api/research", {"opt_in": "yes"}, tok)[0], 400)
+        self.assertEqual(c.api("PUT", "/api/research", {"opt_in": True})[0], 401)
+        self.assertEqual(c.api("PUT", "/api/research", {"opt_in": True}, tok), (200, {"opt_in": True, "about": "/research.txt"}))
+        self.assertTrue(c.api("GET", "/api/me", token=tok)[1]["research_opt_in"])
+        self.assertNotIn("research_opt_in", Client(self.app).api("GET", "/api/@orbit")[1])  # not public
+        c.api("PUT", "/api/research", {"opt_in": False}, tok)
+        self.assertEqual(self.app.research_pool(self.app_conn()), [])
+
+    def test_deleted_history_is_gone_from_disk(self):
+        import sqlite3
+        # A second connection stays open the whole time, as a long-running server's would, so SQLite never
+        # checkpoints and removes the -wal file by itself; only the fix can clear it.
+        # It must read a real table: "SELECT 1" never opens the database file, and then the -wal goes away.
+        keep = sqlite3.connect(self.app.db_path)
+        keep.execute("SELECT count(*) FROM users").fetchone()
+        try:
+            c = self.human()
+            c.post("/compass", {"star": ["truth", "courage"]})
+            secret = "Quartzlantern sentence only in the past"
+            c.post("/compass/line", {"a": "truth", "b": "courage", "sentence": secret})
+            c.post("/compass/unline", {"a": "truth", "b": "courage"})
+
+            def on_disk():
+                found = []
+                for suffix in ("", "-wal"):
+                    if os.path.exists(self.app.db_path + suffix):
+                        with open(self.app.db_path + suffix, "rb") as fh:
+                            if secret.encode() in fh.read():
+                                found.append(suffix or "db")
+                return found
+            self.assertIn("-wal", on_disk())  # the old line really sits in the -wal file before the delete
+            c.get("/compass")
+            self.assertEqual(c.post("/compass/history/delete", {"sure": "1"})[0], 303)
+            self.assertEqual(on_disk(), [])
+        finally:
+            keep.close()
+
+    def test_a_blocked_checkpoint_is_reported_not_hidden(self):
+        class Busy:
+            def execute(self, sql):
+                return self
+
+            def fetchone(self):
+                return (1, 5, 2)
+        self.assertFalse(self.app.clear_wal(Busy(), tries=2))
+
+    def test_research_page_promises_only_what_civil_compass_controls(self):
+        import re
+        promises = ("We never sell your data.",
+                    "Apart from what you choose to show on your public pages, we share only anonymous totals, "
+                    "never a single person's shape, words or reflections. If we ever want to share more, "
+                    "we'll ask you first.",
+                    "No website is perfectly safe. We keep as little as we need, you can delete your history "
+                    "any time, and if your data is ever exposed, we'll tell you.")
+        b = Client(self.app).get("/research")[2]
+        shown = " ".join(re.sub(r"<[^>]+>", "", b).replace("&#x27;", "'").replace("&#39;", "'").split())
+        t = Client(self.app).get("/research.txt")[2]
+        for words in promises:
+            self.assertIn(words, shown)
+            self.assertIn(words, " ".join(t.split()))
+        self.assertNotIn("We share only anonymous totals", shown + t)
+        self.assertNotIn("<", t)
+
     def test_old_copy_is_gone(self):
         page = self.human().get("/compass")[2]
         for claim in ("drawn largest", "night sky", "nearest neighbour"):
@@ -442,6 +555,21 @@ class T(unittest.TestCase):
         self.assertTrue({"x", "y"} <= cols)
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertTrue({"lines", "constellation_versions"} <= tables)
+        conn.close()
+
+    def test_old_users_start_opted_out_of_research(self):
+        import sqlite3
+        path = os.path.join(self.tmp.name, "old-users.db")
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, handle TEXT UNIQUE NOT NULL, name TEXT NOT NULL, "
+                     "kind TEXT NOT NULL, bio TEXT NOT NULL DEFAULT '', pw_hash TEXT, is_admin INTEGER NOT NULL "
+                     "DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)")
+        conn.execute("INSERT INTO users (handle,name,kind,created_at) VALUES ('old','Old','human',1)")
+        conn.commit()
+        conn.close()
+        App(path)
+        conn = sqlite3.connect(path)
+        self.assertEqual(conn.execute("SELECT research_optin FROM users WHERE handle='old'").fetchone()[0], 0)
         conn.close()
 
     def app_conn(self):
