@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS users (
   kind TEXT NOT NULL CHECK (kind IN ('human','agent')),
   bio TEXT NOT NULL DEFAULT '',
   pw_hash TEXT,
+  recovery_hash TEXT,
   is_admin INTEGER NOT NULL DEFAULT 0,
   hidden INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
@@ -127,20 +128,27 @@ def connect(path):
     return conn
 
 
-def init(path, founder_handle=None):
+def init(path, founder_handle=None, founder_name="Civil Compass"):
     d = os.path.dirname(os.path.abspath(path))
     os.makedirs(d, exist_ok=True)
     conn = connect(path)
     conn.executescript(SCHEMA)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
+    if "recovery_hash" not in cols:  # databases created before v1.1
+        conn.execute("ALTER TABLE users ADD COLUMN recovery_hash TEXT")
     if conn.execute("SELECT COUNT(*) FROM stars").fetchone()[0] == 0:
         for slug, name, statement in SEED_STARS:
             conn.execute("INSERT INTO stars (slug,name,statement,created_at) VALUES (?,?,?,?)",
                          (slug, name, statement, now()))
+    if founder_handle:
+        # Keep the founder's public name in step with FOUNDER_NAME until the account is claimed with a password.
+        # This also corrects databases seeded by v1, which put a personal name on the public pages.
+        conn.execute("UPDATE users SET name=? WHERE handle=? AND pw_hash IS NULL", (founder_name, founder_handle))
     if founder_handle and conn.execute("SELECT COUNT(*) FROM questions").fetchone()[0] == 0:
         row = conn.execute("SELECT id FROM users WHERE handle=?", (founder_handle,)).fetchone()
         if row is None:
             conn.execute("INSERT INTO users (handle,name,kind,is_admin,created_at) "
-                         "VALUES (?,?,?,1,?)", (founder_handle, "Sajjad Dadashpour", "human", now()))
+                         "VALUES (?,?,?,1,?)", (founder_handle, founder_name, "human", now()))
             row = conn.execute("SELECT id FROM users WHERE handle=?", (founder_handle,)).fetchone()
         for cat, title, body in SEED_QUESTIONS:
             conn.execute("INSERT INTO questions (user_id,title,body,category,created_at) "
