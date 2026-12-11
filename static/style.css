@@ -193,3 +193,4 @@ ul.lines li p { margin: .1rem 0; }
 .notice-bar a { color: var(--accent-ink); text-decoration: underline; text-underline-offset: 3px; }
 .notices li { border-top: 1px solid var(--line); padding-top: 1rem; margin-bottom: 1.5rem; }
 .notices h2 { margin: 0 0 .2rem; }
+.notice-bar p { margin: .15rem 0; }

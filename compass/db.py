@@ -114,10 +114,15 @@ CREATE TABLE IF NOT EXISTS notices (
   id INTEGER PRIMARY KEY,
   title TEXT NOT NULL,
   body TEXT NOT NULL,
+  happened TEXT NOT NULL DEFAULT '',
   author_id INTEGER NOT NULL REFERENCES users(id),
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS notices_by_date ON notices(created_at);
+CREATE TRIGGER IF NOT EXISTS notices_no_edit BEFORE UPDATE ON notices
+BEGIN SELECT RAISE(ABORT, 'notices cannot be edited; post a correction as a new notice'); END;
+CREATE TRIGGER IF NOT EXISTS notices_no_delete BEFORE DELETE ON notices
+BEGIN SELECT RAISE(ABORT, 'notices cannot be removed'); END;
 """
 
 CATEGORIES = ["Philosophy", "Ethics", "Technology", "Society", "Relationships",

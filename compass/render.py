@@ -179,10 +179,10 @@ NAV = [("/questions", "Questions"), ("/sky", "Sky"), ("/people", "People"), ("/a
 
 
 def notice_date(ts):
-    return time.strftime("%d %b %Y", time.gmtime(ts))
+    return time.strftime("%d %b %Y, %H:%M UTC", time.gmtime(ts))
 
 
-def page(title, body, user=None, path="/", csrf="", notice=None):
+def page(title, body, user=None, path="/", csrf="", notices=()):
     links = "".join(
         f'<a href="{href}"{" aria-current=page" if path.startswith(href) else ""}>{label}</a>'
         for href, label in NAV)
@@ -196,9 +196,10 @@ def page(title, body, user=None, path="/", csrf="", notice=None):
         acct = '<a href="/login">Sign in</a><a class="btn small" href="/signup">Join</a>'
     txt = (path.rstrip("/") or "/index") + ".txt"
     bar = ""
-    if notice:
-        bar = (f'<div class="notice-bar" role="status"><div class="wrap"><a href="/notices#n{notice["id"]}">'
-               f'<strong>Notice, {notice_date(notice["created_at"])}:</strong> {E(notice["title"])}</a></div></div>\n')
+    if notices:
+        bar = ('<div class="notice-bar" role="status"><div class="wrap">' + "".join(
+            f'<p><a href="/notices#n{n["id"]}"><strong>Notice, {notice_date(n["created_at"])}:</strong> '
+            f'{E(n["title"])}</a></p>' for n in notices) + '</div></div>\n')
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
