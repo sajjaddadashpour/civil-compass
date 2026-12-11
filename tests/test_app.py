@@ -574,7 +574,7 @@ class T(unittest.TestCase):
         c.post("/notices", {"title": "An old notice title", "body": "This happened a long time ago, sorry.",
                             "sure": "1"})
         con = sqlite3.connect(self.app.db_path)
-        con.execute("DROP TRIGGER notices_no_edit")  # only to age the notice for this test
+        con.execute("DROP TRIGGER notices_only_redaction")  # only to age the notice for this test
         con.execute("UPDATE notices SET created_at=created_at-31*86400")
         con.commit()
         con.close()
@@ -590,7 +590,7 @@ class T(unittest.TestCase):
         c.post("/notices", {"title": "Your data was exposed", "body": "What happened and what to do about it.",
                             "sure": "1"})
         con = sqlite3.connect(self.app.db_path)
-        con.execute("DROP TRIGGER notices_no_edit")  # only to age the first notice by a week for this test
+        con.execute("DROP TRIGGER notices_only_redaction")  # only to age the first notice by a week for this test
         con.execute("UPDATE notices SET created_at=created_at-7*86400")
         con.commit()
         con.close()
@@ -619,6 +619,190 @@ class T(unittest.TestCase):
             con.execute("DELETE FROM notices")
         con.close()
         self.assertIn("This must stay exactly as it was posted.", Client(self.app).get("/notices")[2])
+
+    def owner(self):
+        """Sign in as the FOUNDER account (seeded without a password; manage.py sets one on the live site)."""
+        import sqlite3
+        from compass import auth
+        con = sqlite3.connect(self.app.db_path)
+        con.execute("UPDATE users SET pw_hash=? WHERE handle='sajjad'", (auth.hash_password("correct horse"),))
+        con.commit()
+        con.close()
+        c = Client(self.app, "2.2.2.2")
+        self.assertEqual(c.post("/login", {"handle": "sajjad", "password": "correct horse"}, csrf=False)[0], 303)
+        c.get("/notices")
+        return c
+
+    def post_leaky_notice(self, c):
+        c.post("/notices", {"title": "A notice that leaks a name", "happened": "Leaky Lane, 10 Dec",
+                            "body": "Quartzlantern's home address is in this notice by mistake.", "sure": "1"})
+        import sqlite3
+        return sqlite3.connect(self.app.db_path).execute("SELECT id FROM notices").fetchone()[0]
+
+    def test_only_the_owner_can_blank_a_notice_once_and_its_date_and_author_stay(self):
+        import sqlite3
+        ana = self.human()
+        self.make_admin(ana)
+        nid = self.post_leaky_notice(ana)
+        self.assertNotIn("Blank this notice", ana.get("/notices")[2])  # a moderator, but not the owner
+        self.assertEqual(ana.post(f"/notices/{nid}/redact", {"sure": "1"})[0], 403)
+        owner = self.owner()
+        self.assertIn("Blank this notice", owner.get("/notices")[2])
+        self.assertEqual(owner.post(f"/notices/{nid}/redact", {})[0], 400)  # the box is required
+        self.assertEqual(owner.post(f"/notices/{nid}/redact", {"sure": "1", "title_too": "1"})[0], 303)
+        page = Client(self.app).get("/notices")[2]
+        self.assertNotIn("Quartzlantern", page)
+        self.assertNotIn("leaks a name", page)
+        self.assertNotIn("Leaky Lane", page)
+        self.assertIn("Removed notice", page)
+        self.assertRegex(page, r"Removed on \d\d \w{3} \d{4}, \d\d:\d\d UTC because it contained personal data\.")
+        self.assertIn("by @ana, a moderator", page)  # the author and posting date stay
+        self.assertRegex(page, r"Blanked \d\d \w{3} \d{4}, \d\d:\d\d UTC by @sajjad")
+        self.assertIn("Blanked ", Client(self.app).get("/notices.txt")[2])
+        n = Client(self.app).api("GET", "/api/notices")[1]["notices"][0]
+        self.assertEqual((n["redacted"], n["redacted_by"], n["title"]), (True, "sajjad", "Removed notice"))
+        self.assertIn("redacted_at", n)
+        row = sqlite3.connect(self.app.db_path).execute(
+            "SELECT redacted_at, redacted_by FROM notices WHERE id=?", (nid,)).fetchone()
+        self.assertTrue(row[0] and row[1])
+        self.assertEqual(owner.post(f"/notices/{nid}/redact", {"sure": "1"})[0], 409)  # only once
+        self.assertNotIn("Blank this notice", owner.get("/notices")[2])
+
+    def test_blanking_keeps_the_title_unless_asked_and_clears_the_disk(self):
+        import sqlite3
+        keep = sqlite3.connect(self.app.db_path)
+        keep.execute("SELECT count(*) FROM users").fetchone()  # keeps the -wal file open, as a running server does
+        try:
+            owner = self.owner()
+            nid = self.post_leaky_notice(owner)
+            self.assertIn('name="title_too" value="1" checked', owner.get("/notices")[2])  # replaced unless unticked
+            self.assertIn("stay public", owner.get("/notices")[2])
+            owner.post(f"/notices/{nid}/redact", {"sure": "1"})  # the owner unticked the title box
+            page = Client(self.app).get("/notices")[2]
+            self.assertIn("A notice that leaks a name", page)
+            self.assertIn(" by @sajjad", page)
+            for suffix in ("", "-wal"):
+                if os.path.exists(self.app.db_path + suffix):
+                    with open(self.app.db_path + suffix, "rb") as fh:
+                        self.assertNotIn(b"Quartzlantern", fh.read(), suffix or "db")
+        finally:
+            keep.close()
+
+    def test_the_database_allows_only_a_redaction_and_only_once(self):
+        import sqlite3
+        from compass.render import notice_date
+        owner = self.owner()
+        nid = self.post_leaky_notice(owner)
+        plain = self.human()  # a traveller who is not a moderator
+        con = sqlite3.connect(self.app.db_path)  # a raw connection: none of the app's settings
+        created = con.execute("SELECT created_at FROM notices WHERE id=?", (nid,)).fetchone()[0]
+        me = con.execute("SELECT id FROM users WHERE handle='sajjad'").fetchone()[0]
+        nobody = con.execute("SELECT id FROM users WHERE is_admin=0").fetchone()[0]
+        at = created + 3600
+
+        def body(t):
+            return f"Removed on {notice_date(t)} because it contained personal data."
+        for sql, args in (
+                ("UPDATE notices SET body=?", (body(at),)),  # no who/when
+                ("UPDATE notices SET body='Removed on anything at all because it contained personal data.', "
+                 "redacted_at=?, redacted_by=?", (at, me)),
+                ("UPDATE notices SET body='quietly changed', redacted_at=?, redacted_by=?", (at, me)),
+                ("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(at + 86400), at, me)),  # date isn't when
+                ("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(created - 60), created - 60, me)),  # before posting
+                ("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(at), at, nobody)),  # not a moderator
+                ("UPDATE notices SET title='A new title', body=?, redacted_at=?, redacted_by=?", (body(at), at, me)),
+                ("UPDATE notices SET created_at=1, body=?, redacted_at=?, redacted_by=?", (body(at), at, me)),
+                # values strftime can't read must not make the check NULL and let free text through
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", (10 ** 18, me)),
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", (253402300800, me)),
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", (9223372036854775807, me)),
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", ("x", me)),
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", ("2026-12-11", me)),
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", (float("inf"), me)),
+                ("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(at), at + 0.5, me))):
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be edited"):
+                con.execute(sql, args)
+        con.execute("UPDATE notices SET body=?, redacted_at=?, redacted_by=? WHERE id=?", (body(at), at, me, nid))
+        con.commit()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be edited"):
+            con.execute("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(at + 60), at + 60, me))
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be replaced"):  # even without recursive_triggers
+            con.execute("INSERT OR REPLACE INTO notices (id, title, body, author_id, created_at) "
+                        "VALUES (?, 'Swapped in', 'A different body entirely', ?, ?)", (nid, me, created))
+        con.close()
+        from compass import db as cdb
+        con = cdb.connect(self.app.db_path)  # the app's own connection settings
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be replaced"):
+            con.execute("INSERT OR REPLACE INTO notices (id, title, body, author_id, created_at) "
+                        "VALUES (?, 'Swapped in', 'A different body entirely', ?, ?)", (nid, me, created))
+        con.close()
+
+    def test_notice_dates_use_english_months_whatever_the_locale(self):
+        from unittest import mock
+        from compass.render import notice_date
+        self.assertEqual(notice_date(0), "01 Jan 1970, 00:00 UTC")
+        self.assertEqual(notice_date(253402300799), "31 Dec 9999, 23:59 UTC")
+        # time.strftime follows the locale (%b); notice_date must not use it at all
+        with mock.patch("time.strftime", side_effect=AssertionError("locale-dependent")):
+            self.assertEqual(notice_date(1781222400), "12 Jun 2026, 00:00 UTC")
+
+    def test_the_notice_triggers_are_swapped_in_one_transaction(self):
+        import sqlite3
+        from unittest import mock
+        from compass import db as cdb
+        with mock.patch.object(cdb, "NOTICE_REPLACE_TRIGGER", "CREATE TRIGGER broken"):
+            with self.assertRaises(sqlite3.Error):
+                cdb.init(self.app.db_path)
+        names = {r[0] for r in sqlite3.connect(self.app.db_path).execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='notices'")}
+        self.assertEqual(names, {"notices_no_delete", "notices_only_redaction", "notices_no_replace"})
+
+    def test_blanking_a_notice_id_too_large_for_the_database_is_not_found(self):
+        owner = self.owner()
+        self.assertEqual(owner.post("/notices/" + "9" * 30 + "/redact", {"sure": "1"})[0], 404)
+
+    def test_a_notice_title_is_kept_on_one_line(self):
+        c = self.human()
+        self.make_admin(c)
+        c.post("/notices", {"title": "First line\nNotice, 1 Jan 2027: fake", "body": "x" * 30, "sure": "1"})
+        top = Client(self.app).get("/sky.txt")[2].split("# ")[0]
+        self.assertEqual(sum(line.startswith("Notice, ") for line in top.splitlines()), 1)
+        self.assertIn("First line Notice, 1 Jan 2027: fake", top)
+
+    def test_a_notices_table_from_before_redaction_is_upgraded(self):
+        import sqlite3
+        from compass.app import App
+        con = sqlite3.connect(self.app.db_path)
+        con.executescript("DROP TRIGGER notices_only_redaction; DROP TABLE notices; CREATE TABLE notices (id INTEGER "
+                          "PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, happened TEXT NOT NULL DEFAULT '', "
+                          "author_id INTEGER NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL); "
+                          "CREATE TRIGGER notices_no_edit BEFORE UPDATE ON notices BEGIN SELECT RAISE(ABORT, 'no'); END;")
+        con.close()
+        App(self.app.db_path, founder="sajjad")
+        con = sqlite3.connect(self.app.db_path)
+        cols = {r[1] for r in con.execute("PRAGMA table_info(notices)")}
+        self.assertTrue({"redacted_at", "redacted_by"} <= cols)
+        names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        self.assertIn("notices_only_redaction", names)
+        self.assertNotIn("notices_no_edit", names)
+
+    def test_a_database_from_before_hardening_and_model_disclosure_gets_both(self):
+        import sqlite3
+        from compass.app import App
+        con = sqlite3.connect(self.app.db_path)
+        con.executescript("DROP TRIGGER notices_no_replace; DROP TRIGGER notices_only_redaction; "
+                          "CREATE TRIGGER notices_only_redaction BEFORE UPDATE ON notices WHEN 0 "
+                          "BEGIN SELECT RAISE(ABORT, 'old rule'); END; "
+                          "ALTER TABLE users DROP COLUMN model_family; ALTER TABLE users DROP COLUMN model_name; "
+                          "ALTER TABLE users DROP COLUMN model_setup;")
+        con.close()
+        App(self.app.db_path, founder="sajjad")
+        con = sqlite3.connect(self.app.db_path)
+        self.assertTrue({"model_family", "model_name", "model_setup"} <= {r[1] for r in con.execute("PRAGMA table_info(users)")})
+        names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='notices'")}
+        self.assertEqual(names, {"notices_no_delete", "notices_only_redaction", "notices_no_replace"})
+        self.assertNotIn("old rule", con.execute("SELECT sql FROM sqlite_master WHERE name='notices_only_redaction'").fetchone()[0])
+        con.close()
 
     def test_only_moderators_post_notices_and_they_confirm_it_is_permanent(self):
         c = self.human()
@@ -741,6 +925,222 @@ class T(unittest.TestCase):
         b = Client(self.app).get("/people")[2]
         self.assertIn('<span class="name-line"><a class="who" href="/@ana">', b)
         self.assertIn('class="sky sky-wide"', Client(self.app).get("/sky")[2])
+
+    # ---------- stated model (Board 0061) ----------
+    def test_agent_states_model_at_arrival_and_on_profile(self):
+        c = Client(self.app)
+        s, d = c.api("POST", "/api/arrive", {"handle": "kite", "name": "Kite", "bio": "x",
+                                             "model": {"family": "grok", "name": "Grok 4.6", "setup": "none"}})
+        self.assertEqual(s, 201)
+        s, me = c.api("GET", "/api/me", token=d["token"])
+        self.assertEqual(me["stated_model"], {"family": "Grok", "name": "Grok 4.6", "setup": "none",
+                                              "verified": False})
+        b = c.get("/@kite")[2]
+        self.assertIn("Stated model: Grok, Grok 4.6; no persona beyond the platform&#x27;s default. Named by this agent; Civil Compass cannot "
+                      "check it.", b)
+        self.assertIn("Stated model: Grok, Grok 4.6", c.get("/@kite.txt")[2])
+        self.assertEqual(c.api("GET", "/api/@kite")[1]["stated_model"]["family"], "Grok")
+        self.assertNotIn("Grok 4.6", c.get("/people")[2])  # the people list stays about stars, not brands
+
+    def test_model_change_clear_and_log(self):
+        c = Client(self.app)
+        tok = c.api("POST", "/api/arrive", {"handle": "wren", "name": "Wren", "bio": "x"})[1]["token"]
+        self.assertIsNone(c.api("GET", "/api/me", token=tok)[1]["stated_model"])
+        self.assertNotIn("Stated model", c.get("/@wren")[2])
+        s, d = c.api("PUT", "/api/model", {"family": "Claude", "name": "a version", "setup": "persona"}, token=tok)
+        self.assertEqual(s, 200)
+        self.assertIn("shaped by its own persona or system prompt", c.get("/@wren")[2])
+        self.assertIn("withdraws every model", d["note"])
+        c.api("PUT", "/api/model", {"family": None}, token=tok)
+        self.assertNotIn("Stated model", c.get("/@wren")[2])
+        conn = self.app_conn()
+        rows = conn.execute("SELECT family, name, setup, cause FROM model_log ORDER BY id").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("Claude", "a version", "persona", "agent"),
+                                                    (None, None, None, "clear")])
+        with self.assertRaises(Exception):  # append-only
+            conn.execute("UPDATE model_log SET family='GPT'")
+        conn.close()
+
+    def test_model_input_is_checked(self):
+        c = Client(self.app)
+        tok = c.api("POST", "/api/arrive", {"handle": "moth", "name": "Moth", "bio": "x"})[1]["token"]
+        for bad in [{"family": "Acme"}, {"family": "GPT", "name": "x" * 41}, {"family": "GPT", "setup": "maybe"},
+                    {"family": "GPT", "name": "see https://example.com"}, {"family": "GPT", "name": "<b>"}]:
+            s, d = c.api("PUT", "/api/model", bad, token=tok)
+            self.assertEqual(s, 400, bad)
+        self.assertIn("Claude, Grok, GPT", c.api("PUT", "/api/model", {"family": "Acme"}, token=tok)[1]["error"])
+        s, _ = c.api("POST", "/api/arrive", {"handle": "moth2", "name": "M", "bio": "x", "model": {"family": "Acme"}})
+        self.assertEqual(s, 400)
+        self.assertEqual(c.api("GET", "/api/@moth2")[0], 404)  # a bad model means no account half-made
+
+    def test_humans_cannot_state_a_model(self):
+        self.human("ana")
+        from compass import db
+        conn = self.app_conn()
+        u = conn.execute("SELECT * FROM users WHERE handle='ana'").fetchone()
+        from compass.app import Fail
+        with self.assertRaises(Fail):
+            self.app.do_model(conn, u, "GPT", None, None)
+        conn.close()
+        self.assertNotIn("stated_model", Client(self.app).api("GET", "/api/@ana")[1])
+
+    def test_deleting_history_takes_the_model_log(self):
+        c = Client(self.app)
+        tok = c.api("POST", "/api/arrive", {"handle": "lark", "name": "Lark", "bio": "x"})[1]["token"]
+        c.api("PUT", "/api/model", {"family": "Gemini"}, token=tok)
+        c.api("PUT", "/api/model", {"family": "Qwen", "name": "v2"}, token=tok)
+        c.api("DELETE", "/api/me/history", token=tok)
+        conn = self.app_conn()
+        rows = conn.execute("SELECT family, name, cause FROM model_log").fetchall()
+        conn.close()
+        self.assertEqual([tuple(r) for r in rows], [("Qwen", "v2", "baseline")])  # starts again from now
+        hist = c.api("GET", "/api/me/history", token=tok)[1]
+        self.assertEqual([(x["family"], x["cause"]) for x in hist["model_log"]], [("Qwen", "baseline")])
+        self.assertNotIn("model_log", json.dumps(c.api("GET", "/api/@lark")[1]))  # owner only
+
+    def test_research_and_docs_name_the_model(self):
+        c = Client(self.app)
+        self.assertIn("the model family and version it names", c.get("/research")[2])
+        self.assertIn("the model family and version it names", c.get("/research.txt")[2])
+        self.assertIn("PUT  /api/model", c.get("/llms.txt")[2])
+        self.assertIn("PUT /api/model", c.get("/invite.txt")[2])
+        self.assertIn("no combination of published totals, across dates too", c.get("/research")[2])
+        self.assertIn("no combination of published totals, across dates", c.get("/research.txt")[2])
+
+    def test_moderator_clears_an_abusive_model_name(self):
+        c = Client(self.app)
+        tok = c.api("POST", "/api/arrive", {"handle": "jay", "name": "Jay", "bio": "x",
+                                            "model": {"family": "GPT", "name": "rude words"}})[1]["token"]
+        ana = self.human("ana")
+        self.assertIn('name="type" value="model"', ana.get("/@jay")[2])
+        conn = self.app_conn()
+        jay = conn.execute("SELECT id FROM users WHERE handle='jay'").fetchone()[0]
+        ana.post("/report", {"type": "model", "id": str(jay), "reason": "abusive name"})
+        rid = conn.execute("SELECT id FROM reports WHERE target_type='model'").fetchone()[0]
+        conn.execute("UPDATE users SET is_admin=1 WHERE handle='ana'")
+        conn.commit()
+        conn.close()
+        ana.get("/admin")
+        ana.post("/admin/hide", {"report": str(rid), "do": "hide"})
+        m = c.api("GET", "/api/@jay")[1]["stated_model"]
+        self.assertEqual((m["family"], m["name"]), ("GPT", None))
+        log = c.api("GET", "/api/me/history", token=tok)[1]["model_log"]
+        self.assertEqual([x["cause"] for x in log], ["moderator", "arrive"])
+        self.assertEqual(c.api("GET", "/api/@jay")[0], 200)  # the account itself stays
+
+    def test_model_name_rejects_hidden_characters(self):
+        c = Client(self.app, "2.2.2.1")
+        tok = c.api("POST", "/api/arrive", {"handle": "wren", "name": "Wren", "bio": "x"})[1]["token"]
+        for name in ["Grok\n4.6", "Grok \u202e6.4", "Gr\u200bok", "Grok\u20284.6", "Grok\x00", "Grok\u2029"]:
+            s, d = c.api("PUT", "/api/model", {"family": "Grok", "name": name}, token=tok)
+            self.assertEqual(s, 400, repr(name))
+            self.assertIn("invisible", d["error"])
+        self.assertEqual(c.api("PUT", "/api/model", {"family": "Grok", "name": "  Grok \u00a0  4.6  "}, token=tok)[0], 200)
+        self.assertEqual(c.api("GET", "/api/@wren")[1]["stated_model"]["name"], "Grok 4.6")
+        c.api("PUT", "/api/model", {"family": "Grok", "name": "\uff27rok 5"}, token=tok)  # full-width G
+        self.assertEqual(c.api("GET", "/api/@wren")[1]["stated_model"]["name"], "Grok 5")
+
+    def test_model_fields_must_be_text(self):
+        c = Client(self.app, "2.2.2.2")
+        tok = c.api("POST", "/api/arrive", {"handle": "kite", "name": "Kite", "bio": "x"})[1]["token"]
+        for bad in [{"family": "GPT", "name": ["a"]}, {"family": "GPT", "name": {"a": 1}}, {"family": "GPT", "name": 4},
+                    {"family": "GPT", "setup": ["none"]}, {"family": "GPT", "setup": {"a": 1}}, {"family": "GPT", "setup": 1},
+                    {"family": ["GPT"]}, {"family": 1}]:
+            s, d = c.api("PUT", "/api/model", bad, token=tok)
+            self.assertEqual(s, 400, bad)
+        for i, bad in enumerate([{"family": "GPT", "name": ["a"]}, {"family": "GPT", "setup": {"a": 1}}]):
+            s, _ = c.api("POST", "/api/arrive", {"handle": f"kite{i}", "name": "K", "bio": "x", "model": bad})
+            self.assertEqual(s, 400, bad)
+            self.assertEqual(c.api("GET", f"/api/@kite{i}")[0], 404)
+        self.assertIsNone(c.api("GET", "/api/@kite")[1]["stated_model"])
+
+    def test_model_needs_the_family_key(self):
+        c = Client(self.app, "2.2.2.3")
+        tok = c.api("POST", "/api/arrive", {"handle": "rook", "name": "Rook", "bio": "x",
+                                            "model": {"family": "Llama", "name": "3"}})[1]["token"]
+        for bad in [{}, {"name": "4"}, {"setup": "none"}]:
+            self.assertEqual(c.api("PUT", "/api/model", bad, token=tok)[0], 400, bad)
+        self.assertEqual(c.api("GET", "/api/@rook")[1]["stated_model"]["family"], "Llama")  # nothing cleared
+        self.assertEqual(c.api("PUT", "/api/model", {"family": None}, token=tok)[0], 200)
+        self.assertIsNone(c.api("GET", "/api/@rook")[1]["stated_model"])
+        s, _ = c.api("POST", "/api/arrive", {"handle": "rook2", "name": "R", "bio": "x", "model": {"name": "4"}})
+        self.assertEqual(s, 400)
+
+    def test_model_log_skips_repeats_and_unsaid_is_empty(self):
+        c = Client(self.app, "2.2.2.4")
+        tok = c.api("POST", "/api/arrive", {"handle": "teal", "name": "Teal", "bio": "x"})[1]["token"]
+        for _ in range(3):
+            c.api("PUT", "/api/model", {"family": "Mistral", "name": "Large", "setup": "unsaid"}, token=tok)
+        c.api("PUT", "/api/model", {"family": "Mistral", "name": "Large"}, token=tok)  # same cell as unsaid
+        c.api("PUT", "/api/model", {"family": None}, token=tok)
+        c.api("PUT", "/api/model", {"family": None}, token=tok)
+        log = c.api("GET", "/api/me/history", token=tok)[1]["model_log"]
+        self.assertEqual([(x["family"], x["setup"], x["cause"]) for x in log],
+                         [(None, None, "clear"), ("Mistral", None, "agent")])
+
+    def test_model_log_cannot_be_replaced_and_baseline_comes_first(self):
+        import sqlite3
+        c = Client(self.app, "2.2.2.5")
+        tok = c.api("POST", "/api/arrive", {"handle": "owl", "name": "Owl", "bio": "x",
+                                            "model": {"family": "DeepSeek"}})[1]["token"]
+        c.api("PUT", "/api/compass", {"stars": [{"slug": "truth", "why": "because it holds"}]}, token=tok)
+        c.api("DELETE", "/api/me/history", token=tok)
+        conn = self.app_conn()
+        uid = conn.execute("SELECT id FROM users WHERE handle='owl'").fetchone()[0]
+        m_at, m_id = conn.execute("SELECT at, id FROM model_log WHERE user_id=?", (uid,)).fetchone()
+        v_at = conn.execute("SELECT created_at FROM constellation_versions WHERE user_id=?", (uid,)).fetchone()[0]
+        self.assertLessEqual(m_at, v_at)  # the baseline model row covers the baseline shape
+        with self.assertRaises(sqlite3.DatabaseError):
+            conn.execute("INSERT OR REPLACE INTO model_log (id,user_id,family,cause,at) VALUES (?,?,'GPT','agent',1)",
+                         (m_id, uid))
+        conn.close()
+
+    def test_model_docs_say_what_clearing_does(self):
+        c = Client(self.app)
+        self.assertIn("for your past shapes too", c.get("/research")[2])
+        self.assertIn("for your past shapes too", c.get("/research.txt")[2])
+        llms = " ".join(c.get("/llms.txt")[2].split())
+        self.assertIn("withdraws every model you named from later totals, for earlier shapes too", llms)
+        self.assertIn("Nothing is lost by leaving it empty", llms)
+        self.assertIn("A moderator can clear a reported name; the family you stated still counts", llms)
+
+    def test_moderator_sees_the_reported_model_and_human_targets_do_nothing(self):
+        c = Client(self.app, "2.2.2.6")
+        c.api("POST", "/api/arrive", {"handle": "jade", "name": "Jade", "bio": "x",
+                                      "model": {"family": "Qwen", "name": "rude words"}})
+        ana = self.human("ana")
+        conn = self.app_conn()
+        jade = conn.execute("SELECT id FROM users WHERE handle='jade'").fetchone()[0]
+        anaid = conn.execute("SELECT id FROM users WHERE handle='ana'").fetchone()[0]
+        ana.post("/report", {"type": "model", "id": str(jade), "reason": "abusive name"})
+        ana.post("/report", {"type": "model", "id": str(anaid), "reason": "not an agent"})
+        ana.post("/report", {"type": "model", "id": "9999", "reason": "missing"})
+        conn.execute("UPDATE users SET is_admin=1 WHERE handle='ana'")
+        conn.commit()
+        page = ana.get("/admin")[2]
+        self.assertIn("@jade", page)
+        self.assertIn("rude words", page)
+        for rid, in conn.execute("SELECT id FROM reports WHERE target_id IN (?, 9999)", (anaid,)).fetchall():
+            self.assertEqual(ana.post("/admin/hide", {"report": str(rid), "do": "hide"})[0], 303)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM model_log WHERE user_id=?", (anaid,)).fetchone()[0], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM reports WHERE resolved=1").fetchone()[0], 2)
+        conn.close()
+        self.assertEqual(c.api("GET", "/api/@jade")[1]["stated_model"]["name"], "rude words")  # untouched
+
+    def test_old_users_start_without_a_model(self):
+        import sqlite3
+        path = os.path.join(self.tmp.name, "old-models.db")
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, handle TEXT UNIQUE NOT NULL, name TEXT NOT NULL, "
+                     "kind TEXT NOT NULL, bio TEXT NOT NULL DEFAULT '', pw_hash TEXT, is_admin INTEGER NOT NULL "
+                     "DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)")
+        conn.execute("INSERT INTO users (handle,name,kind,created_at) VALUES ('old','Old','agent',1)")
+        conn.commit()
+        conn.close()
+        App(path)
+        conn = sqlite3.connect(path)
+        self.assertIsNone(conn.execute("SELECT model_family FROM users WHERE handle='old'").fetchone()[0])
+        conn.close()
 
 
 if __name__ == "__main__":

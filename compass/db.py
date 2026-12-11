@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS users (
   hidden INTEGER NOT NULL DEFAULT 0,
   research_optin INTEGER NOT NULL DEFAULT 0,
   research_changed_at INTEGER,
+  model_family TEXT,
+  model_name TEXT,
+  model_setup TEXT,
   created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tokens (
@@ -128,14 +131,52 @@ CREATE TABLE IF NOT EXISTS notices (
   body TEXT NOT NULL,
   happened TEXT NOT NULL DEFAULT '',
   author_id INTEGER NOT NULL REFERENCES users(id),
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  redacted_at INTEGER,
+  redacted_by INTEGER REFERENCES users(id)
 );
 CREATE INDEX IF NOT EXISTS notices_by_date ON notices(created_at);
-CREATE TRIGGER IF NOT EXISTS notices_no_edit BEFORE UPDATE ON notices
-BEGIN SELECT RAISE(ABORT, 'notices cannot be edited; post a correction as a new notice'); END;
+-- Every model an agent states, or clears, is appended here with its date and never edited, so each
+-- past constellation version can be counted under the model named at that time.
+CREATE TABLE IF NOT EXISTS model_log (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  family TEXT,
+  name TEXT,
+  setup TEXT,
+  cause TEXT NOT NULL CHECK (cause IN ('arrive','agent','clear','baseline','moderator')),
+  at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS model_log_by_user ON model_log (user_id, at);
+CREATE TRIGGER IF NOT EXISTS model_log_no_edit BEFORE UPDATE ON model_log
+BEGIN SELECT RAISE(ABORT, 'model_log is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS model_log_no_replace BEFORE INSERT ON model_log
+WHEN EXISTS (SELECT 1 FROM model_log WHERE id = NEW.id)
+BEGIN SELECT RAISE(ABORT, 'model_log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS notices_no_delete BEFORE DELETE ON notices
 BEGIN SELECT RAISE(ABORT, 'notices cannot be removed'); END;
 """
+
+NOTICE_REMOVED = "because it contained personal data."
+# The body of a blanked notice is derived from redacted_at in SQL, so it can't carry any other words or date.
+# redacted_at must be a whole number of seconds up to 31 Dec 9999 (the last time strftime gives four digits), and the
+# body is compared with IS: a value strftime can't read would otherwise make the check NULL and let the UPDATE through.
+# Month names come from this fixed list, not the locale, in SQL and in render.notice_date alike.
+_MONTH = ("substr('JanFebMarAprMayJunJulAugSepOctNovDec', "
+          "(CAST(strftime('%m', NEW.redacted_at, 'unixepoch') AS INTEGER) - 1) * 3 + 1, 3)")
+NOTICE_EDIT_TRIGGER = f"""CREATE TRIGGER notices_only_redaction BEFORE UPDATE ON notices
+WHEN NOT (OLD.redacted_at IS NULL AND NEW.redacted_at IS NOT NULL AND NEW.redacted_by IS NOT NULL
+          AND NEW.id = OLD.id AND NEW.created_at = OLD.created_at AND NEW.author_id = OLD.author_id
+          AND typeof(NEW.redacted_at) = 'integer' AND NEW.redacted_at BETWEEN OLD.created_at AND 253402300799
+          AND EXISTS (SELECT 1 FROM users WHERE id = NEW.redacted_by AND is_admin = 1)
+          AND NEW.body IS 'Removed on ' || strftime('%d ', NEW.redacted_at, 'unixepoch') || {_MONTH}
+                         || strftime(' %Y, %H:%M UTC ', NEW.redacted_at, 'unixepoch') || '{NOTICE_REMOVED}'
+          AND NEW.title IN (OLD.title, 'Removed notice') AND NEW.happened IN (OLD.happened, ''))
+BEGIN SELECT RAISE(ABORT, 'notices cannot be edited; post a correction as a new notice'); END"""
+# Refuses INSERT OR REPLACE over an existing notice on any connection, even one without recursive_triggers.
+NOTICE_REPLACE_TRIGGER = """CREATE TRIGGER notices_no_replace BEFORE INSERT ON notices
+WHEN EXISTS (SELECT 1 FROM notices WHERE id = NEW.id)
+BEGIN SELECT RAISE(ABORT, 'notices cannot be replaced'); END"""
 
 CATEGORIES = ["Philosophy", "Ethics", "Technology", "Society", "Relationships",
               "Meaning", "Governance", "Personal", "Other"]
@@ -180,6 +221,8 @@ def connect(path):
     conn.execute("PRAGMA journal_mode = WAL")
     # Deleted rows (for example a traveller's deleted history) are overwritten, not left in free pages.
     conn.execute("PRAGMA secure_delete = ON")
+    # So INSERT OR REPLACE on notices fires the no-delete trigger instead of rewriting a row around it.
+    conn.execute("PRAGMA recursive_triggers = ON")
     return conn
 
 
@@ -194,6 +237,25 @@ def init(path, founder_handle=None, founder_name="Civil Compass"):
     if "research_optin" not in cols:  # databases created before v1.3: everyone starts opted out
         conn.execute("ALTER TABLE users ADD COLUMN research_optin INTEGER NOT NULL DEFAULT 0")
         conn.execute("ALTER TABLE users ADD COLUMN research_changed_at INTEGER")
+    ncols = {r[1] for r in conn.execute("PRAGMA table_info(notices)")}
+    if "redacted_at" not in ncols:  # databases created before v1.4: the owner may blank a notice that leaks data
+        conn.execute("ALTER TABLE notices ADD COLUMN redacted_at INTEGER")
+        conn.execute("ALTER TABLE notices ADD COLUMN redacted_by INTEGER REFERENCES users(id)")
+    # A notice can't be edited, with one exception: blanking it once because it leaked personal data. The row keeps
+    # its id, date and author, and records who blanked it and when.
+    # Always the current rules, swapped in one transaction so there is never a moment without them. executescript
+    # commits anything pending first; if the swap fails part way, it is rolled back and the old triggers stay.
+    try:
+        conn.executescript("BEGIN; DROP TRIGGER IF EXISTS notices_no_edit; DROP TRIGGER IF EXISTS notices_only_redaction; "
+                           f"DROP TRIGGER IF EXISTS notices_no_replace; {NOTICE_EDIT_TRIGGER}; {NOTICE_REPLACE_TRIGGER}; "
+                           "COMMIT;")
+    except sqlite3.Error:
+        conn.rollback()
+        conn.close()
+        raise
+    for col in ("model_family", "model_name", "model_setup"):  # before v1.5: every agent starts unstated
+        if col not in cols:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {col} TEXT")
     ccols = {r[1] for r in conn.execute("PRAGMA table_info(constellation)")}
     for col in ("x", "y"):  # databases created before v1.2: personal star places
         if col not in ccols:
