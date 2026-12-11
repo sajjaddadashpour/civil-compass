@@ -231,24 +231,222 @@ class T(unittest.TestCase):
             for j in range(i + 1, len(boxes)):
                 self.assertFalse(_hit(boxes[i], boxes[j], pad=0), (i, j))
 
-    def test_constellation_lines_never_cross(self):
-        from compass.render import _tree, constellation_svg, sky_layout
+    def test_no_line_is_drawn_automatically(self):
+        from compass.render import constellation_svg
         sky = [{"id": i, "slug": f"idea-{i}", "name": f"Idea {i}"} for i in range(14)]
-        pos, _ = sky_layout(sky)
-        pts = [pos[s["slug"]][:2] for s in sky]
-        edges = _tree(pts)
-        self.assertEqual(len(edges), len(pts) - 1)
-        self.assertEqual({j for _, j in edges} | {0}, set(range(len(pts))))
+        svg = constellation_svg(sky[:5], sky)
+        self.assertNotIn("<line", svg)
+        self.assertEqual(set(re.findall(r'r="([\d.]+)" class="star"', svg)), {"4.5"})  # no star ranked above another
+        svg = constellation_svg(sky[:3], sky, links=[("idea-0", "idea-1", "They go together."),
+                                                    ("idea-0", "idea-9", "Not one of mine.")])
+        self.assertEqual(svg.count("<line"), 1)  # only lines between the traveller's own stars
+        self.assertIn("<title>They go together.</title>", svg)
 
-        def cross(a, b, c, d):
-            o = lambda p, q, r: (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-            return o(a, b, c) * o(a, b, d) < 0 and o(c, d, a) * o(c, d, b) < 0
-        for i, (a, b) in enumerate(edges):
-            for c, d in edges[i + 1:]:
-                if len({a, b, c, d}) == 4:
-                    self.assertFalse(cross(pts[a], pts[b], pts[c], pts[d]))
-        svg = constellation_svg(sky[:3], sky)
-        self.assertIn('r="6.5"', svg)  # the lead star is drawn largest
+    def test_placed_star_is_drawn_where_it_was_put(self):
+        from compass.render import constellation_svg
+        sky = [{"id": i, "slug": f"idea-{i}", "name": f"Idea {i}"} for i in range(5)]
+        svg = constellation_svg(sky[:2], sky, places={"idea-1": (0.5, 0.25)})
+        self.assertIn('cx="300.0" cy="85.0" r="4.5" class="star"', svg)
+
+    def place(self, c, star, spot):
+        return c.post("/compass/place", {"star": star, "spot": spot})
+
+    def test_place_a_star_by_tapping_a_spot(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth", "courage"]})
+        page = c.get("/compass")[2]
+        self.assertEqual(page.count('name="spot"'), 144)
+        self.assertIn('aria-label="Place here: column 1, row 1"', page)
+        s, h, _ = self.place(c, "courage", "15,8")
+        self.assertEqual(s, 303)
+        self.assertEqual(h["Location"], "/compass?pick=courage#shape")
+        x, y = self.app_conn().execute("SELECT c.x, c.y FROM constellation c JOIN stars s ON s.id=c.star_id "
+                                       "WHERE s.slug='courage'").fetchone()
+        self.assertAlmostEqual(x, 0.04 + 0.92 * 15.5 / 16, places=3)
+        self.assertAlmostEqual(y, 0.07 + 0.86 * 8.5 / 9, places=3)
+        self.assertIn('value="courage" required checked', c.get("/compass?pick=courage")[2])
+        # A place survives saving the compass again.
+        c.post("/compass", {"star": ["truth", "courage"], "why_truth": "changed"})
+        self.assertIsNotNone(self.app_conn().execute("SELECT x FROM constellation WHERE x IS NOT NULL").fetchone())
+        for bad in ("16,0", "0,9", "a,b", ""):
+            self.assertEqual(self.place(c, "courage", bad)[0], 400, bad)
+        self.assertEqual(self.place(c, "wisdom", "1,1")[0], 400)  # not one of my stars
+
+    def test_tapping_a_taken_spot_swaps_the_two_stars(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth", "courage"]})
+        self.place(c, "truth", "2,2")
+        self.place(c, "courage", "10,5")
+        self.place(c, "courage", "2,2")
+        rows = dict(self.app_conn().execute("SELECT s.slug, c.x FROM constellation c JOIN stars s ON "
+                                            "s.id=c.star_id").fetchall())
+        self.assertAlmostEqual(rows["courage"], 0.04 + 0.92 * 2.5 / 16, places=3)
+        self.assertAlmostEqual(rows["truth"], 0.04 + 0.92 * 10.5 / 16, places=3)
+
+    def test_draw_and_remove_a_line_with_a_sentence(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth", "courage", "wisdom"]})
+        s, _, _ = c.post("/compass/line", {"a": "truth", "b": "courage", "sentence": "Truth needs courage to be said."})
+        self.assertEqual(s, 303)
+        pub = Client(self.app).get("/@ana")[2]
+        self.assertIn("Truth needs courage to be said.", pub)
+        self.assertEqual(pub.count('class="line"'), 1)
+        self.assertEqual(set(re.findall(r'r="([\d.]+)" class="star"', pub)), {"4.5"})  # all stars one size
+        self.assertIn("Truth and Courage: Truth needs courage to be said.", Client(self.app).get("/@ana.txt")[2])
+        # Drawing the same pair again, either way round, changes its sentence.
+        c.post("/compass/line", {"a": "courage", "b": "truth", "sentence": "Courage makes truth possible."})
+        self.assertEqual(self.app_conn().execute("SELECT COUNT(*) FROM lines").fetchone()[0], 1)
+        self.assertEqual(c.post("/compass/line", {"a": "truth", "b": "truth", "sentence": "Same star twice."})[0], 400)
+        self.assertEqual(c.post("/compass/line", {"a": "truth", "b": "growth", "sentence": "Not my star."})[0], 400)
+        self.assertEqual(c.post("/compass/line", {"a": "truth", "b": "wisdom", "sentence": "shrt"})[0], 400)
+        c.post("/compass/unline", {"a": "courage", "b": "truth"})
+        self.assertNotIn('class="line"', Client(self.app).get("/@ana")[2])
+
+    def test_dropping_a_star_drops_its_lines(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth", "courage", "wisdom"]})
+        c.post("/compass/line", {"a": "truth", "b": "courage", "sentence": "Truth needs courage."})
+        c.post("/compass/line", {"a": "truth", "b": "wisdom", "sentence": "Wisdom weighs truth."})
+        c.post("/compass", {"star": ["truth", "wisdom"]})
+        self.assertNotIn("Truth needs courage.", Client(self.app).get("/@ana")[2])
+        self.assertIn("Wisdom weighs truth.", Client(self.app).get("/@ana")[2])
+
+    def test_line_limit(self):
+        c = self.human()
+        stars = ["truth", "courage", "discipline", "compassion", "wisdom", "integrity", "growth", "freedom"]
+        c.post("/compass", {"star": stars})
+        mine = [r[0] for r in self.app_conn().execute(
+            "SELECT s.slug FROM constellation c JOIN stars s ON s.id=c.star_id ORDER BY c.position")]
+        pairs = [(a, b) for i, a in enumerate(mine) for b in mine[i + 1:]]
+        self.assertGreater(len(pairs), 24)
+        for a, b in pairs[:24]:
+            self.assertEqual(c.post("/compass/line", {"a": a, "b": b, "sentence": "They are connected."})[0], 303)
+        a, b = pairs[24]
+        self.assertEqual(c.post("/compass/line", {"a": a, "b": b, "sentence": "One line too many."})[0], 400)
+
+    def test_every_change_is_kept_and_only_the_owner_sees_it(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth", "courage"]})
+        c.post("/compass", {"star": ["truth", "courage"]})  # no change, no new version
+        self.place(c, "truth", "3,3")
+        c.post("/compass/line", {"a": "truth", "b": "courage", "sentence": "Truth needs courage."})
+        n = self.app_conn().execute("SELECT COUNT(*) FROM constellation_versions").fetchone()[0]
+        self.assertEqual(n, 3)
+        page = c.get("/compass")[2]
+        self.assertIn("How my constellation changed", page)
+        self.assertIn("2 stars, 1 line: Truth, Courage", page)
+        self.assertNotIn("How my constellation changed", Client(self.app).get("/@ana")[2])
+        self.assertNotIn("How my constellation changed", self.human("bo", "3.3.3.3").get("/@ana")[2])
+
+    def test_delete_my_history(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth", "courage"]})
+        c.post("/compass/line", {"a": "truth", "b": "courage", "sentence": "Truth needs courage."})
+        c.post("/compass/unline", {"a": "truth", "b": "courage"})
+        page = c.get("/compass")[2]
+        self.assertIn("Lines and stars you remove stay in this history until you delete it.", page)
+        self.assertIn("Only you can see this list on Civil Compass", page)
+        self.assertNotIn("Only you can see this list.", page)
+        bo = self.human("bo", "3.3.3.3")
+        bo.post("/compass", {"star": ["wisdom"]})
+        self.assertEqual(c.post("/compass/history/delete", {})[0], 400)  # the box must be ticked
+        c.csrf = "wrong"
+        self.assertEqual(c.post("/compass/history/delete", {"sure": "1"})[0], 403)
+        c.get("/compass")
+        self.assertEqual(c.post("/compass/history/delete", {"sure": "1"})[0], 303)
+        db = self.app_conn()
+        uid = db.execute("SELECT id FROM users WHERE handle='ana'").fetchone()[0]
+        left = [json.loads(r[0]) for r in db.execute("SELECT shape FROM constellation_versions WHERE user_id=?", (uid,))]
+        self.assertEqual([v["cause"] for v in left], ["baseline"])  # history restarts from the current shape
+        self.assertEqual(left[0]["lines"], [])  # the removed line is gone
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM constellation_versions").fetchone()[0], 2)  # bo's stays
+        self.assertIn("Truth", Client(self.app).get("/@ana")[2])  # the current constellation stays
+
+    def test_versions_carry_format_order_and_cause(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth", "courage"]})
+        v = json.loads(self.app_conn().execute("SELECT shape FROM constellation_versions").fetchone()[0])
+        self.assertEqual((v["v"], v["cause"]), (1, "traveller"))
+        self.assertEqual([(x["slug"], x["position"]) for x in v["stars"]], [("truth", 0), ("courage", 1)])
+
+    def test_moderation_is_not_recorded_as_a_change_of_mind(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth", "courage", "wisdom"]})
+        c.post("/compass/line", {"a": "truth", "b": "courage", "sentence": "Truth needs courage."})
+        conn = self.app_conn()
+        conn.execute("UPDATE stars SET hidden=1 WHERE slug='courage'")
+        conn.commit()
+        self.place(c, "truth", "4,4")
+        v = json.loads(conn.execute("SELECT shape FROM constellation_versions ORDER BY id DESC").fetchone()[0])
+        kept = {x["slug"]: x["hidden"] for x in v["stars"]}
+        self.assertEqual(kept, {"truth": False, "courage": True, "wisdom": False})
+        self.assertEqual([(x["from"], x["to"], x["hidden"]) for x in v["lines"]], [("truth", "courage", True)])
+
+    def test_existing_constellations_get_a_baseline(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth"]})
+        conn = self.app_conn()
+        conn.execute("DELETE FROM constellation_versions")  # as before this change shipped
+        conn.commit()
+        App(self.app.db_path, founder="sajjad")  # the next start
+        App(self.app.db_path, founder="sajjad")  # and the one after adds nothing
+        rows = [json.loads(r[0]) for r in conn.execute("SELECT shape FROM constellation_versions")]
+        self.assertEqual([(r["cause"], [x["slug"] for x in r["stars"]]) for r in rows], [("baseline", ["truth"])])
+
+    def test_old_copy_is_gone(self):
+        page = self.human().get("/compass")[2]
+        for claim in ("drawn largest", "night sky", "nearest neighbour"):
+            self.assertNotIn(claim, page)
+
+    def test_api_places_lines_and_history(self):
+        c = Client(self.app, "2.2.2.2")
+        tok = c.api("POST", "/api/arrive", {"handle": "orbit", "name": "Orbit"})[1]["token"]
+        s, d = c.api("PUT", "/api/compass", {"stars": [{"slug": "wisdom", "x": 0.2, "y": 0.8}, {"slug": "growth"}],
+                                             "lines": [{"from": "wisdom", "to": "growth",
+                                                        "sentence": "Wisdom is what growth leaves behind."}]}, tok)
+        self.assertEqual(s, 200, d)
+        self.assertEqual((d["stars"][0]["x"], d["stars"][0]["y"]), (0.2, 0.8))
+        self.assertIsNone(d["stars"][1]["x"])
+        self.assertEqual(d["lines"], [{"from": "wisdom", "to": "growth",
+                                       "sentence": "Wisdom is what growth leaves behind."}])
+        # Leaving lines and places out keeps them.
+        d = c.api("PUT", "/api/compass", {"stars": [{"slug": "wisdom", "why": "order"}, "growth"]}, tok)[1]
+        self.assertEqual(d["stars"][0]["x"], 0.2)
+        self.assertEqual(len(d["lines"]), 1)
+        self.assertEqual(c.api("PUT", "/api/compass", {"stars": [{"slug": "wisdom", "x": 1.5, "y": 0}]}, tok)[0], 400)
+        self.assertEqual(c.api("PUT", "/api/compass", {"stars": ["wisdom"], "lines": "x"}, tok)[0], 400)
+        self.assertEqual(Client(self.app).api("GET", "/api/@orbit")[1]["lines"][0]["from"], "wisdom")
+        s, h = c.api("GET", "/api/me/history", token=tok)
+        self.assertEqual(s, 200)
+        self.assertEqual(len(h["versions"]), 2)
+        self.assertEqual(h["versions"][0]["stars"][0]["why"], "order")
+        self.assertEqual(Client(self.app).api("GET", "/api/me/history")[0], 401)
+        self.assertEqual(Client(self.app).api("DELETE", "/api/me/history")[0], 401)
+        s, d = c.api("DELETE", "/api/me/history", token=tok)
+        self.assertEqual((s, d["deleted"]), (200, 2))
+        left = c.api("GET", "/api/me/history", token=tok)[1]["versions"]
+        self.assertEqual([v["cause"] for v in left], ["baseline"])
+        self.assertEqual(len(c.api("GET", "/api/me", token=tok)[1]["stars"]), 2)
+
+    def test_old_database_gains_places(self):
+        import sqlite3
+        path = os.path.join(self.tmp.name, "old.db")
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE constellation (user_id INTEGER, star_id INTEGER, position INTEGER, why TEXT, "
+                     "PRIMARY KEY (user_id, star_id))")
+        conn.commit()
+        conn.close()
+        App(path, founder="sajjad")
+        conn = sqlite3.connect(path)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(constellation)")}
+        self.assertTrue({"x", "y"} <= cols)
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        self.assertTrue({"lines", "constellation_versions"} <= tables)
+        conn.close()
+
+    def app_conn(self):
+        from compass import db
+        return db.connect(self.app.db_path)
 
     def test_profile_constellation_is_framed(self):
         from compass.render import constellation_svg

@@ -90,8 +90,11 @@ figcaption { color: var(--ink-2); font-size: .85rem; margin-top: .5rem; }
 .star { fill: var(--star); }
 .halo { fill: var(--star); opacity: .14; }
 .star-faint { fill: var(--star-faint); opacity: .75; }
-.line { fill: none; stroke: var(--star); stroke-width: 1.2; opacity: .55; }
+/* Only lines a traveller drew are shown; each carries their sentence as its title. */
+.line { fill: none; stroke: var(--star); stroke-width: 1.6; opacity: .7; }
 .star-label { fill: #e9e4d8; font: 13px var(--sans); }
+/* A dark edge keeps a name readable where a traveller's line passes under it. */
+.star-label { paint-order: stroke; stroke: var(--night); stroke-width: 3px; stroke-linejoin: round; }
 .sky a:hover .star { fill: #fff; }
 
 /* blocks */
@@ -141,7 +144,7 @@ details.card[open] > summary { margin-bottom: 1rem; }
 /* forms */
 .stack { display: grid; gap: 1rem; }
 label { display: grid; gap: .35rem; font-weight: 600; font-size: .95rem; }
-input:not([type=checkbox]), textarea, select { font: 400 1rem/1.5 var(--sans); color: var(--ink); background: var(--paper);
+input:not([type=checkbox]):not([type=radio]), textarea, select { font: 400 1rem/1.5 var(--sans); color: var(--ink); background: var(--paper);
   border: 1.5px solid var(--line); border-radius: 8px; padding: .6rem .75rem; width: 100%; }
 input:focus, textarea:focus, select:focus { border-color: var(--accent); outline: none; }
 .pick { display: flex; gap: .6rem; align-items: baseline; font-weight: 400; flex-wrap: wrap; }
@@ -167,3 +170,19 @@ meter { width: 100%; height: .6rem; }
 }
 .profile-head { margin-top: 1.5rem; }
 @media (prefers-color-scheme: dark) { .sky { outline: 1px solid var(--line); } }
+
+/* Shape it: a 16 x 9 grid of buttons over the drawing. Tapping one places the chosen star there (no JavaScript). */
+.place-sky { position: relative; margin-top: 1rem; }
+.place-grid { position: absolute; left: 4%; right: 4%; top: 7%; bottom: 7%; display: grid;
+  grid-template-columns: repeat(16, 1fr); grid-template-rows: repeat(9, 1fr); }
+.place-grid button { background: transparent; border: 0; padding: 0; margin: 0; cursor: crosshair; border-radius: 50%; }
+.place-grid button:hover, .place-grid button:focus-visible { box-shadow: inset 0 0 0 2px var(--star);
+  outline: none; background: rgba(242, 207, 122, .12); }
+fieldset.chips { border: 0; padding: 0; margin: .5rem 0 0; }
+fieldset.chips legend { font-weight: 600; font-size: .95rem; margin-bottom: .4rem; }
+.chip:has(input:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+@media (max-width: 520px) { .pair { grid-template-columns: 1fr; } }
+ul.lines li p { margin: .1rem 0; }
+.history ol { margin: 0; }
+.history li { padding: .4rem 0; border-bottom: 1px solid var(--line); }
