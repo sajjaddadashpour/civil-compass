@@ -210,6 +210,26 @@ class T(unittest.TestCase):
         self.assertEqual(s, 404)
         self.assertIn("error", json.loads(b))
 
+    def test_sky_layout_never_overlaps_and_keeps_old_stars_in_place(self):
+        from compass.render import _box, _hit, sky_layout
+        sky = [{"id": i, "slug": slug, "name": name} for i, (slug, name) in enumerate(
+            [("truth", "Truth"), ("courage", "Courage"), ("discipline", "Discipline"), ("compassion", "Compassion"),
+             ("wisdom", "Wisdom"), ("integrity", "Integrity"), ("growth", "Growth"), ("freedom", "Freedom"),
+             ("justice", "Justice"), ("forgiveness", "Forgiveness")], start=1)]
+        before, h1 = sky_layout(sky)
+        two_more = sky + [{"id": 50 + i, "slug": f"new-{i}", "name": f"New {i}"} for i in range(2)]
+        same, h2 = sky_layout(two_more)
+        self.assertEqual(h1, h2)
+        for slug in before:  # same sky size: older stars do not move
+            self.assertEqual(before[slug], same[slug])
+        more = sky + [{"id": 100 + i, "slug": f"idea-{i}", "name": f"Idea number {i}"} for i in range(30)]
+        after, _ = sky_layout(more)
+        names = {s["slug"]: s["name"] for s in more}
+        boxes = [_box(x, y, names[k], a) for k, (x, y, a) in after.items()]
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                self.assertFalse(_hit(boxes[i], boxes[j], pad=0), (i, j))
+
 
 if __name__ == "__main__":
     unittest.main()
