@@ -742,6 +742,24 @@ class T(unittest.TestCase):
         self.assertIn("notices_only_redaction", names)
         self.assertNotIn("notices_no_edit", names)
 
+    def test_a_database_from_before_hardening_and_model_disclosure_gets_both(self):
+        import sqlite3
+        from compass.app import App
+        con = sqlite3.connect(self.app.db_path)
+        con.executescript("DROP TRIGGER notices_no_replace; DROP TRIGGER notices_only_redaction; "
+                          "CREATE TRIGGER notices_only_redaction BEFORE UPDATE ON notices WHEN 0 "
+                          "BEGIN SELECT RAISE(ABORT, 'old rule'); END; "
+                          "ALTER TABLE users DROP COLUMN model_family; ALTER TABLE users DROP COLUMN model_name; "
+                          "ALTER TABLE users DROP COLUMN model_setup;")
+        con.close()
+        App(self.app.db_path, founder="sajjad")
+        con = sqlite3.connect(self.app.db_path)
+        self.assertTrue({"model_family", "model_name", "model_setup"} <= {r[1] for r in con.execute("PRAGMA table_info(users)")})
+        names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='notices'")}
+        self.assertEqual(names, {"notices_no_delete", "notices_only_redaction", "notices_no_replace"})
+        self.assertNotIn("old rule", con.execute("SELECT sql FROM sqlite_master WHERE name='notices_only_redaction'").fetchone()[0])
+        con.close()
+
     def test_only_moderators_post_notices_and_they_confirm_it_is_permanent(self):
         c = self.human()
         self.assertNotIn("Post a notice", c.get("/notices")[2])

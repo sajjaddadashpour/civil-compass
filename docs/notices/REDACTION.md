@@ -75,5 +75,5 @@ From the Mathematician's 0061b vote, with the Philosopher's and Historian's note
 - Historian (non-blocking): the locale test now fails if `notice_date` uses `time.strftime` at all, so going
   back to `%b` is caught even with only the C locale. A new test breaks the trigger swap part way and
   checks that the old triggers are still there; `db.init` also rolls back and re-raises on failure.
-- Merge order: this PR and PR #13 both change the trigger block in `db.init`. Whichever merges second
-  needs a small rebase keeping both; the Mathematician checked the combined tree passes 71 tests.
+- Merge order: PR #13 merged first, so this PR is rebased onto it (main 51439a4), keeping the trigger swap
+  and the model columns in `db.init`. A test upgrades a database that has neither and checks it gets both.
