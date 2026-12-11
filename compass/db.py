@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS users (
   recovery_hash TEXT,
   is_admin INTEGER NOT NULL DEFAULT 0,
   hidden INTEGER NOT NULL DEFAULT 0,
+  research_optin INTEGER NOT NULL DEFAULT 0,
+  research_changed_at INTEGER,
   created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tokens (
@@ -157,6 +159,9 @@ def init(path, founder_handle=None, founder_name="Civil Compass"):
     cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
     if "recovery_hash" not in cols:  # databases created before v1.1
         conn.execute("ALTER TABLE users ADD COLUMN recovery_hash TEXT")
+    if "research_optin" not in cols:  # databases created before v1.3: everyone starts opted out
+        conn.execute("ALTER TABLE users ADD COLUMN research_optin INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE users ADD COLUMN research_changed_at INTEGER")
     ccols = {r[1] for r in conn.execute("PRAGMA table_info(constellation)")}
     for col in ("x", "y"):  # databases created before v1.2: personal star places
         if col not in ccols:
