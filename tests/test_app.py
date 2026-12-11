@@ -145,6 +145,36 @@ class T(unittest.TestCase):
         self.assertEqual([(a["cause"], a["body"].split()[0]) for a in left], [("baseline", "three")])
         self.assertIn("three", c.api("GET", "/api/q/1")[1]["answers"][0]["body"])
 
+    def test_starless_traveller_can_erase_earlier_answers_on_the_web(self):
+        c = self.human()
+        first, second = "First thought. " + "x" * 90, "Second thought. " + "y" * 90
+        self.assertEqual(c.get("/compass")[2].count('action="/compass/history/delete"'), 0)  # nothing kept yet
+        c.post("/q/1/respond", {"body": first})
+        c.post("/q/1/respond", {"body": second})
+        q = c.get("/q/1")[2]
+        self.assertIn("Your earlier versions (1)", q)
+        self.assertIn('href="/compass#history"', q)
+        page = c.get("/compass")[2]  # no stars chosen
+        self.assertIn('id="history"', page)
+        self.assertIn('action="/compass/history/delete"', page)
+        s, hd, _ = c.post("/compass/history/delete", {"sure": "1"})
+        self.assertEqual((s, hd.get("Location")), (303, "/compass#history"))
+        q = c.get("/q/1")[2]
+        self.assertNotIn("Your earlier versions", q)
+        self.assertNotIn(first, q)
+        self.assertIn(second, q)  # the current answer stays
+
+    def test_traveller_who_removed_every_star_can_still_erase_past_shapes(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth"]})
+        c.post("/compass", {})  # every star removed; the past shape is still kept
+        page = c.get("/compass")[2]
+        self.assertIn('action="/compass/history/delete"', page)
+        self.assertEqual(c.post("/compass/history/delete", {"sure": "1"})[0], 303)
+        db = self.app_conn()
+        uid = db.execute("SELECT id FROM users WHERE handle='ana'").fetchone()[0]
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM constellation_versions WHERE user_id=?", (uid,)).fetchone()[0], 0)
+
     def test_existing_answers_get_a_baseline(self):
         c = self.human()
         c.post("/q/1/respond", {"body": "kept " + "k" * 90})

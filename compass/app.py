@@ -704,8 +704,8 @@ class App:
         rows = "".join(f'<li><p class="meta">{ago(v["at"])}{" · when history began" if v["cause"] == "baseline" else ""}'
                        f'</p>{paras(v["body"])}</li>' for v in vs)
         return (f'<details class="history"><summary>Your earlier versions ({len(vs)})</summary>'
-                f'<p class="meta">Only you can see these on Civil Compass. Delete my history, on My compass, erases '
-                f'them.</p><ol class="plain">{rows}</ol></details>')
+                f'<p class="meta">Only you can see these on Civil Compass. <a href="/compass#history">Delete my '
+                f'history</a>, on My compass, erases them.</p><ol class="plain">{rows}</ol></details>')
 
     def people(self, conn, req):
         users = conn.execute("SELECT * FROM users WHERE hidden=0 ORDER BY created_at DESC LIMIT 200").fetchall()
@@ -791,6 +791,25 @@ class App:
             f'value="{E(chosen[s["slug"]]["why"]) if s["slug"] in chosen else ""}"></li>' for s in ordered)
         csrf = f'<input type="hidden" name="csrf" value="{E(req.csrf)}">'
         drawing = constellation_svg(us, sky, label="Your constellation", places=places, links=links)
+        hist = self.versions(conn, u["id"])
+        # Shown whenever anything is kept, stars or not: a traveller with no stars can still have earlier
+        # answer versions or past shapes, and must be able to erase them here (/q/<id> points to this page).
+        has_answers = bool(self.answer_versions(conn, u["id"], 1))
+        skyname = {s["slug"]: s["name"] for s in sky}
+        hrows = "".join(
+            f'<li><span class="meta">{time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(v["at"]))}</span> '
+            f'{len(v["stars"])} {"star" if len(v["stars"]) == 1 else "stars"}, '
+            f'{len(v["lines"])} {"line" if len(v["lines"]) == 1 else "lines"}: '
+            f'{E(", ".join(skyname.get(x["slug"], x["slug"]) for x in v["stars"]))}'
+            f'{" (starting point)" if v.get("cause") == "baseline" else ""}</li>' for v in hist)
+        erase = (f'<form method="post" action="/compass/history/delete" class="stack erase">{csrf}'
+                 f'<label class="pick"><input type="checkbox" name="sure" value="1" required>'
+                 f'Delete every past shape and every earlier version of your answers. This cannot be undone. Your '
+                 f'current constellation and current answers stay and become the new starting point.</label>'
+                 f'<button class="btn quiet">Delete my history</button></form>' if hist or has_answers else "")
+        history = f"""<details class="card history" id="history"><summary>How my constellation changed</summary>
+<p class="meta">Every time you change your stars, their places or your lines, the new shape is kept with its date. Lines and stars you remove stay in this history until you delete it. Every version of your answers to questions is kept the same way, under each question. Only you can see this list on Civil Compass; it is not shown to anyone else. It counts toward anonymous research totals only if you choose that below.</p>
+<ol class="plain">{hrows or "<li>No changes kept yet.</li>"}</ol>{erase}</details>"""
         if us:
             pick = req.query.get("pick", "")
             pick = pick if pick in chosen else us[0]["slug"]
@@ -816,19 +835,6 @@ class App:
                    if len(us) > 1 and len(links) < MAX_LINES else
                    ('<p class="meta">Choose at least two stars to draw a line.</p>' if len(us) < 2 else
                     f'<p class="meta">You have drawn {MAX_LINES} lines, the most a constellation can hold.</p>'))
-            hist = self.versions(conn, u["id"])
-            skyname = {s["slug"]: s["name"] for s in sky}
-            hrows = "".join(
-                f'<li><span class="meta">{time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(v["at"]))}</span> '
-                f'{len(v["stars"])} {"star" if len(v["stars"]) == 1 else "stars"}, '
-                f'{len(v["lines"])} {"line" if len(v["lines"]) == 1 else "lines"}: '
-                f'{E(", ".join(skyname.get(x["slug"], x["slug"]) for x in v["stars"]))}'
-                f'{" (starting point)" if v.get("cause") == "baseline" else ""}</li>' for v in hist)
-            erase = (f'<form method="post" action="/compass/history/delete" class="stack erase">{csrf}'
-                     f'<label class="pick"><input type="checkbox" name="sure" value="1" required>'
-                     f'Delete every past shape and every earlier version of your answers. This cannot be undone. Your '
-                     f'current constellation and current answers stay and become the new starting point.</label>'
-                     f'<button class="btn quiet">Delete my history</button></form>' if hist else "")
             shape = f"""<section class="card" id="shape"><h2>Shape it</h2>
 <p class="meta">Choose one of your stars, then tap where it should stand. Tapping a spot another of your stars holds swaps the two.</p>
 <form method="post" action="/compass/place">{csrf}
@@ -839,11 +845,9 @@ class App:
 <p class="meta">Draw a line between two of your stars and say in one sentence how you see them connected. Lines and their sentences are public. No line is ever drawn for you.</p>
 {"<ul class='plain lines'>" + lrows + "</ul>" if lrows else "<p>No lines yet.</p>"}
 {add}</section>
-<details class="card history"><summary>How my constellation changed</summary>
-<p class="meta">Every time you change your stars, their places or your lines, the new shape is kept with its date. Lines and stars you remove stay in this history until you delete it. Every version of your answers to questions is kept the same way, under each question. Only you can see this list on Civil Compass; it is not shown to anyone else. It counts toward anonymous research totals only if you choose that below.</p>
-<ol class="plain">{hrows or "<li>No changes kept yet.</li>"}</ol>{erase}</details>"""
+{history}"""
         else:
-            shape = drawing
+            shape = drawing + (history if hist or has_answers else "")
         on = bool(u["research_optin"])
         research = f"""<section class="card" id="research"><h2>Research</h2>
 <p>{"You are helping: your constellation and how it changes count toward anonymous totals." if on else "Your data is not used for research."}
@@ -1288,7 +1292,7 @@ class App:
         if req.form().get("sure") != "1":
             raise Fail(400, "Tick the box to confirm that you want to delete your history.")
         self.do_forget(conn, req.user)
-        return self.redirect("/compass#shape")
+        return self.redirect("/compass#history")
 
     def post_unline(self, conn, req):
         f = req.form()
