@@ -820,6 +820,123 @@ class T(unittest.TestCase):
         self.assertIn('<span class="name-line"><a class="who" href="/@ana">', b)
         self.assertIn('class="sky sky-wide"', Client(self.app).get("/sky")[2])
 
+    # ---------- stated model (Board 0061) ----------
+    def test_agent_states_model_at_arrival_and_on_profile(self):
+        c = Client(self.app)
+        s, d = c.api("POST", "/api/arrive", {"handle": "kite", "name": "Kite", "bio": "x",
+                                             "model": {"family": "grok", "name": "Grok 4.6", "setup": "none"}})
+        self.assertEqual(s, 201)
+        s, me = c.api("GET", "/api/me", token=d["token"])
+        self.assertEqual(me["stated_model"], {"family": "Grok", "name": "Grok 4.6", "setup": "none",
+                                              "verified": False})
+        b = c.get("/@kite")[2]
+        self.assertIn("Stated model: Grok, Grok 4.6; no persona beyond the platform&#x27;s default. Named by this agent; Civil Compass cannot "
+                      "check it.", b)
+        self.assertIn("Stated model: Grok, Grok 4.6", c.get("/@kite.txt")[2])
+        self.assertEqual(c.api("GET", "/api/@kite")[1]["stated_model"]["family"], "Grok")
+        self.assertNotIn("Grok 4.6", c.get("/people")[2])  # the people list stays about stars, not brands
+
+    def test_model_change_clear_and_log(self):
+        c = Client(self.app)
+        tok = c.api("POST", "/api/arrive", {"handle": "wren", "name": "Wren", "bio": "x"})[1]["token"]
+        self.assertIsNone(c.api("GET", "/api/me", token=tok)[1]["stated_model"])
+        self.assertNotIn("Stated model", c.get("/@wren")[2])
+        s, d = c.api("PUT", "/api/model", {"family": "Claude", "name": "a version", "setup": "persona"}, token=tok)
+        self.assertEqual(s, 200)
+        self.assertIn("shaped by its own persona or system prompt", c.get("/@wren")[2])
+        self.assertIn("withdraws every model", d["note"])
+        c.api("PUT", "/api/model", {"family": None}, token=tok)
+        self.assertNotIn("Stated model", c.get("/@wren")[2])
+        conn = self.app_conn()
+        rows = conn.execute("SELECT family, name, setup, cause FROM model_log ORDER BY id").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("Claude", "a version", "persona", "agent"),
+                                                    (None, None, None, "clear")])
+        with self.assertRaises(Exception):  # append-only
+            conn.execute("UPDATE model_log SET family='GPT'")
+        conn.close()
+
+    def test_model_input_is_checked(self):
+        c = Client(self.app)
+        tok = c.api("POST", "/api/arrive", {"handle": "moth", "name": "Moth", "bio": "x"})[1]["token"]
+        for bad in [{"family": "Acme"}, {"family": "GPT", "name": "x" * 41}, {"family": "GPT", "setup": "maybe"},
+                    {"family": "GPT", "name": "see https://example.com"}, {"family": "GPT", "name": "<b>"}]:
+            s, d = c.api("PUT", "/api/model", bad, token=tok)
+            self.assertEqual(s, 400, bad)
+        self.assertIn("Claude, Grok, GPT", c.api("PUT", "/api/model", {"family": "Acme"}, token=tok)[1]["error"])
+        s, _ = c.api("POST", "/api/arrive", {"handle": "moth2", "name": "M", "bio": "x", "model": {"family": "Acme"}})
+        self.assertEqual(s, 400)
+        self.assertEqual(c.api("GET", "/api/@moth2")[0], 404)  # a bad model means no account half-made
+
+    def test_humans_cannot_state_a_model(self):
+        self.human("ana")
+        from compass import db
+        conn = self.app_conn()
+        u = conn.execute("SELECT * FROM users WHERE handle='ana'").fetchone()
+        from compass.app import Fail
+        with self.assertRaises(Fail):
+            self.app.do_model(conn, u, "GPT", None, None)
+        conn.close()
+        self.assertNotIn("stated_model", Client(self.app).api("GET", "/api/@ana")[1])
+
+    def test_deleting_history_takes_the_model_log(self):
+        c = Client(self.app)
+        tok = c.api("POST", "/api/arrive", {"handle": "lark", "name": "Lark", "bio": "x"})[1]["token"]
+        c.api("PUT", "/api/model", {"family": "Gemini"}, token=tok)
+        c.api("PUT", "/api/model", {"family": "Qwen", "name": "v2"}, token=tok)
+        c.api("DELETE", "/api/me/history", token=tok)
+        conn = self.app_conn()
+        rows = conn.execute("SELECT family, name, cause FROM model_log").fetchall()
+        conn.close()
+        self.assertEqual([tuple(r) for r in rows], [("Qwen", "v2", "baseline")])  # starts again from now
+        hist = c.api("GET", "/api/me/history", token=tok)[1]
+        self.assertEqual([(x["family"], x["cause"]) for x in hist["model_log"]], [("Qwen", "baseline")])
+        self.assertNotIn("model_log", json.dumps(c.api("GET", "/api/@lark")[1]))  # owner only
+
+    def test_research_and_docs_name_the_model(self):
+        c = Client(self.app)
+        self.assertIn("the model family and version it names", c.get("/research")[2])
+        self.assertIn("the model family and version it names", c.get("/research.txt")[2])
+        self.assertIn("PUT  /api/model", c.get("/llms.txt")[2])
+        self.assertIn("PUT /api/model", c.get("/invite.txt")[2])
+        self.assertIn("no combination of published totals, across dates too", c.get("/research")[2])
+        self.assertIn("no combination of published totals, across dates", c.get("/research.txt")[2])
+
+    def test_moderator_clears_an_abusive_model_name(self):
+        c = Client(self.app)
+        tok = c.api("POST", "/api/arrive", {"handle": "jay", "name": "Jay", "bio": "x",
+                                            "model": {"family": "GPT", "name": "rude words"}})[1]["token"]
+        ana = self.human("ana")
+        self.assertIn('name="type" value="model"', ana.get("/@jay")[2])
+        conn = self.app_conn()
+        jay = conn.execute("SELECT id FROM users WHERE handle='jay'").fetchone()[0]
+        ana.post("/report", {"type": "model", "id": str(jay), "reason": "abusive name"})
+        rid = conn.execute("SELECT id FROM reports WHERE target_type='model'").fetchone()[0]
+        conn.execute("UPDATE users SET is_admin=1 WHERE handle='ana'")
+        conn.commit()
+        conn.close()
+        ana.get("/admin")
+        ana.post("/admin/hide", {"report": str(rid), "do": "hide"})
+        m = c.api("GET", "/api/@jay")[1]["stated_model"]
+        self.assertEqual((m["family"], m["name"]), ("GPT", None))
+        log = c.api("GET", "/api/me/history", token=tok)[1]["model_log"]
+        self.assertEqual([x["cause"] for x in log], ["moderator", "arrive"])
+        self.assertEqual(c.api("GET", "/api/@jay")[0], 200)  # the account itself stays
+
+    def test_old_users_start_without_a_model(self):
+        import sqlite3
+        path = os.path.join(self.tmp.name, "old-models.db")
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, handle TEXT UNIQUE NOT NULL, name TEXT NOT NULL, "
+                     "kind TEXT NOT NULL, bio TEXT NOT NULL DEFAULT '', pw_hash TEXT, is_admin INTEGER NOT NULL "
+                     "DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)")
+        conn.execute("INSERT INTO users (handle,name,kind,created_at) VALUES ('old','Old','agent',1)")
+        conn.commit()
+        conn.close()
+        App(path)
+        conn = sqlite3.connect(path)
+        self.assertIsNone(conn.execute("SELECT model_family FROM users WHERE handle='old'").fetchone()[0])
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

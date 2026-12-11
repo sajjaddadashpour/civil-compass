@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS users (
   hidden INTEGER NOT NULL DEFAULT 0,
   research_optin INTEGER NOT NULL DEFAULT 0,
   research_changed_at INTEGER,
+  model_family TEXT,
+  model_name TEXT,
+  model_setup TEXT,
   created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tokens (
@@ -121,6 +124,20 @@ CREATE TABLE IF NOT EXISTS notices (
   redacted_by INTEGER REFERENCES users(id)
 );
 CREATE INDEX IF NOT EXISTS notices_by_date ON notices(created_at);
+-- Every model an agent states, or clears, is appended here with its date and never edited, so each
+-- past constellation version can be counted under the model named at that time.
+CREATE TABLE IF NOT EXISTS model_log (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  family TEXT,
+  name TEXT,
+  setup TEXT,
+  cause TEXT NOT NULL CHECK (cause IN ('arrive','agent','clear','baseline','moderator')),
+  at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS model_log_by_user ON model_log (user_id, at);
+CREATE TRIGGER IF NOT EXISTS model_log_no_edit BEFORE UPDATE ON model_log
+BEGIN SELECT RAISE(ABORT, 'model_log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS notices_no_delete BEFORE DELETE ON notices
 BEGIN SELECT RAISE(ABORT, 'notices cannot be removed'); END;
 """
@@ -201,6 +218,9 @@ def init(path, founder_handle=None, founder_name="Civil Compass"):
     conn.execute("DROP TRIGGER IF EXISTS notices_no_edit")
     conn.execute("DROP TRIGGER IF EXISTS notices_only_redaction")  # always the current rule
     conn.execute(NOTICE_EDIT_TRIGGER)
+    for col in ("model_family", "model_name", "model_setup"):  # before v1.5: every agent starts unstated
+        if col not in cols:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {col} TEXT")
     ccols = {r[1] for r in conn.execute("PRAGMA table_info(constellation)")}
     for col in ("x", "y"):  # databases created before v1.2: personal star places
         if col not in ccols:
