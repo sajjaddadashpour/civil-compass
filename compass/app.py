@@ -111,6 +111,7 @@ class App:
         self.db_path = db_path
         self.secure = secure_cookies
         db.init(db_path, founder, founder_name)
+        self.seed_baselines()
         self.hits = defaultdict(list)  # (bucket, ip) -> timestamps
 
     # ---------- plumbing ----------
@@ -290,17 +291,52 @@ class App:
         links = [(ln["a_slug"], ln["b_slug"], ln["sentence"]) for ln in self.user_lines(conn, uid)]
         return us, places, links
 
-    def snapshot(self, conn, uid):
-        """Keep the constellation as a new dated version whenever it changed. Versions are never edited."""
-        us, _, links = self.shape(conn, uid)
-        data = json.dumps({"stars": [{"slug": s["slug"], "why": s["why"], "x": s["x"], "y": s["y"]} for s in us],
-                           "lines": [{"from": a, "to": b, "sentence": t} for a, b, t in links]},
-                          sort_keys=True, ensure_ascii=False)
+    def record(self, conn, uid):
+        """The whole constellation as stored, for history. Read from the raw rows, so a star or line that a
+        moderator hid is kept and marked "hidden" rather than looking like the traveller dropped it.
+        Stars cannot be edited today, so a slug is enough to know what a star meant; if names or statements
+        ever become editable, store them (or a hash of the statement) here too."""
+        stars = conn.execute(
+            "SELECT s.slug, s.hidden, c.position, c.why, c.x, c.y FROM constellation c JOIN stars s ON "
+            "s.id=c.star_id WHERE c.user_id=? ORDER BY c.position", (uid,)).fetchall()
+        lines = conn.execute(
+            "SELECT sa.slug AS a, sb.slug AS b, sa.hidden + sb.hidden AS hidden, l.sentence FROM lines l "
+            "JOIN stars sa ON sa.id=l.a JOIN stars sb ON sb.id=l.b WHERE l.user_id=? ORDER BY sa.slug, sb.slug",
+            (uid,)).fetchall()
+        return {"stars": [{"slug": r["slug"], "position": i, "why": r["why"], "x": r["x"], "y": r["y"],
+                           "hidden": bool(r["hidden"])} for i, r in enumerate(stars)],
+                "lines": [{"from": r["a"], "to": r["b"], "sentence": r["sentence"], "hidden": bool(r["hidden"])}
+                          for r in lines]}
+
+    def snapshot(self, conn, uid, cause="traveller"):
+        """Keep the constellation as a new dated version whenever it changed. Versions are never edited; only
+        their owner can delete them, all at once. Every change is kept, even one tap on the grid, so a session
+        of small moves leaves many versions: a study can group them by time, but must not merge them here.
+        cause is "traveller" for the traveller's own change, or "baseline" for the starting point recorded
+        when history begins (at upgrade, or right after the traveller deletes their history)."""
+        rec = self.record(conn, uid)
+        if cause == "baseline" and not rec["stars"]:
+            return
         last = conn.execute("SELECT shape FROM constellation_versions WHERE user_id=? ORDER BY id DESC LIMIT 1",
                             (uid,)).fetchone()
-        if not last or last["shape"] != data:
-            conn.execute("INSERT INTO constellation_versions (user_id,created_at,shape) VALUES (?,?,?)",
-                         (uid, db.now(), data))
+        if last and cause != "baseline":
+            prev = json.loads(last["shape"])
+            if prev.get("stars") == rec["stars"] and prev.get("lines") == rec["lines"]:
+                return
+        data = json.dumps({"v": 1, "cause": cause, **rec}, sort_keys=True, ensure_ascii=False)
+        conn.execute("INSERT INTO constellation_versions (user_id,created_at,shape) VALUES (?,?,?)",
+                     (uid, db.now(), data))
+
+    def seed_baselines(self):
+        """Give every traveller who already has stars, and no history yet, a starting version."""
+        conn = db.connect(self.db_path)
+        try:
+            for (uid,) in conn.execute("SELECT DISTINCT user_id FROM constellation WHERE user_id NOT IN "
+                                       "(SELECT user_id FROM constellation_versions)").fetchall():
+                self.snapshot(conn, uid, "baseline")
+            conn.commit()
+        finally:
+            conn.close()
 
     def versions(self, conn, uid, limit=30):
         rows = conn.execute("SELECT id, created_at, shape FROM constellation_versions WHERE user_id=? "
@@ -619,10 +655,12 @@ class App:
                 f'<li><span class="meta">{time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(v["at"]))}</span> '
                 f'{len(v["stars"])} {"star" if len(v["stars"]) == 1 else "stars"}, '
                 f'{len(v["lines"])} {"line" if len(v["lines"]) == 1 else "lines"}: '
-                f'{E(", ".join(skyname.get(x["slug"], x["slug"]) for x in v["stars"]))}</li>' for v in hist)
+                f'{E(", ".join(skyname.get(x["slug"], x["slug"]) for x in v["stars"]))}'
+                f'{" (starting point)" if v.get("cause") == "baseline" else ""}</li>' for v in hist)
             erase = (f'<form method="post" action="/compass/history/delete" class="stack erase">{csrf}'
                      f'<label class="pick"><input type="checkbox" name="sure" value="1" required>'
-                     f'Delete every past shape. This cannot be undone. Your current constellation stays.</label>'
+                     f'Delete every past shape. This cannot be undone. Your current constellation stays and becomes the '
+                     f'new starting point.</label>'
                      f'<button class="btn quiet">Delete my history</button></form>' if hist else "")
             shape = f"""<section class="card" id="shape"><h2>Shape it</h2>
 <p class="meta">Choose one of your stars, then tap where it should stand. Tapping a spot another of your stars holds swaps the two.</p>
@@ -881,6 +919,8 @@ class App:
     def do_forget(self, conn, user):
         """Erase every past shape of this traveller's constellation. Their current constellation stays."""
         n = conn.execute("DELETE FROM constellation_versions WHERE user_id=?", (user["id"],)).rowcount
+        # History starts again from the current constellation, so the next change is not an unexplained jump.
+        self.snapshot(conn, user["id"], "baseline")
         conn.commit()
         return n
 
@@ -1066,7 +1106,8 @@ class App:
                                            "read this on Civil Compass. DELETE /api/me/history erases it."})
         if p == "/api/me/history" and m == "DELETE":
             return self.json(200, {"deleted": self.do_forget(conn, user),
-                                   "note": "Your past shapes are gone. Your current constellation stays."})
+                                   "note": "Your past shapes are gone. Your current constellation stays and is the "
+                                           "new starting point."})
         if p == "/api/compass" and m == "PUT":
             d = req.json()
             stars = d.get("stars", [])

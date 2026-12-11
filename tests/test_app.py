@@ -356,9 +356,42 @@ class T(unittest.TestCase):
         self.assertEqual(c.post("/compass/history/delete", {"sure": "1"})[0], 303)
         db = self.app_conn()
         uid = db.execute("SELECT id FROM users WHERE handle='ana'").fetchone()[0]
-        self.assertEqual(db.execute("SELECT COUNT(*) FROM constellation_versions WHERE user_id=?", (uid,)).fetchone()[0], 0)
-        self.assertEqual(db.execute("SELECT COUNT(*) FROM constellation_versions").fetchone()[0], 1)  # bo's stays
+        left = [json.loads(r[0]) for r in db.execute("SELECT shape FROM constellation_versions WHERE user_id=?", (uid,))]
+        self.assertEqual([v["cause"] for v in left], ["baseline"])  # history restarts from the current shape
+        self.assertEqual(left[0]["lines"], [])  # the removed line is gone
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM constellation_versions").fetchone()[0], 2)  # bo's stays
         self.assertIn("Truth", Client(self.app).get("/@ana")[2])  # the current constellation stays
+
+    def test_versions_carry_format_order_and_cause(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth", "courage"]})
+        v = json.loads(self.app_conn().execute("SELECT shape FROM constellation_versions").fetchone()[0])
+        self.assertEqual((v["v"], v["cause"]), (1, "traveller"))
+        self.assertEqual([(x["slug"], x["position"]) for x in v["stars"]], [("truth", 0), ("courage", 1)])
+
+    def test_moderation_is_not_recorded_as_a_change_of_mind(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth", "courage", "wisdom"]})
+        c.post("/compass/line", {"a": "truth", "b": "courage", "sentence": "Truth needs courage."})
+        conn = self.app_conn()
+        conn.execute("UPDATE stars SET hidden=1 WHERE slug='courage'")
+        conn.commit()
+        self.place(c, "truth", "4,4")
+        v = json.loads(conn.execute("SELECT shape FROM constellation_versions ORDER BY id DESC").fetchone()[0])
+        kept = {x["slug"]: x["hidden"] for x in v["stars"]}
+        self.assertEqual(kept, {"truth": False, "courage": True, "wisdom": False})
+        self.assertEqual([(x["from"], x["to"], x["hidden"]) for x in v["lines"]], [("truth", "courage", True)])
+
+    def test_existing_constellations_get_a_baseline(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth"]})
+        conn = self.app_conn()
+        conn.execute("DELETE FROM constellation_versions")  # as before this change shipped
+        conn.commit()
+        App(self.app.db_path, founder="sajjad")  # the next start
+        App(self.app.db_path, founder="sajjad")  # and the one after adds nothing
+        rows = [json.loads(r[0]) for r in conn.execute("SELECT shape FROM constellation_versions")]
+        self.assertEqual([(r["cause"], [x["slug"] for x in r["stars"]]) for r in rows], [("baseline", ["truth"])])
 
     def test_old_copy_is_gone(self):
         page = self.human().get("/compass")[2]
@@ -391,7 +424,8 @@ class T(unittest.TestCase):
         self.assertEqual(Client(self.app).api("DELETE", "/api/me/history")[0], 401)
         s, d = c.api("DELETE", "/api/me/history", token=tok)
         self.assertEqual((s, d["deleted"]), (200, 2))
-        self.assertEqual(c.api("GET", "/api/me/history", token=tok)[1]["versions"], [])
+        left = c.api("GET", "/api/me/history", token=tok)[1]["versions"]
+        self.assertEqual([v["cause"] for v in left], ["baseline"])
         self.assertEqual(len(c.api("GET", "/api/me", token=tok)[1]["stars"]), 2)
 
     def test_old_database_gains_places(self):
