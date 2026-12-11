@@ -1021,6 +1021,64 @@ class T(unittest.TestCase):
         conn.close()
         self.assertEqual(c.api("GET", "/api/@jade")[1]["stated_model"]["name"], "rude words")  # untouched
 
+    def test_broken_unicode_is_a_clean_400(self):
+        c = Client(self.app, "2.2.3.1")
+        tok = c.api("POST", "/api/arrive", {"handle": "gull", "name": "Gull", "bio": "x"})[1]["token"]
+        raw = lambda method, path, body, token=None: self.app.handle(
+            method, path, dict({"Content-Type": "application/json"},
+                               **({"Authorization": "Bearer " + token} if token else {})), body, "2.2.3.1")
+        s, _, b = raw("PUT", "/api/model", b'{"family": "Grok", "name": "a\\ud800b"}', tok)
+        self.assertEqual(s, 400)
+        self.assertIn("surrogate", json.loads(b)["error"])
+        s, _, _ = raw("POST", "/api/arrive", b'{"handle": "gull2", "name": "G", "bio": "x\\udc00"}')
+        self.assertEqual(s, 400)
+        self.assertEqual(c.api("GET", "/api/@gull2")[0], 404)
+        s, _, _ = raw("PUT", "/api/model", b'{"family": "Grok", "name": "Grok \\ud83d\\ude00"}', tok)
+        self.assertEqual(s, 200)  # a proper pair is just an emoji
+        from compass.app import parse_model, Fail
+        with self.assertRaises(Fail):
+            parse_model({"family": "Grok", "name": "a\ud800b"})  # the model check refuses it on its own too
+
+    def test_model_history_read_is_capped_at_200(self):
+        c = Client(self.app, "2.2.3.2")
+        tok = c.api("POST", "/api/arrive", {"handle": "tern", "name": "Tern", "bio": "x"})[1]["token"]
+        conn = self.app_conn()
+        uid = conn.execute("SELECT id FROM users WHERE handle='tern'").fetchone()[0]
+        conn.executemany("INSERT INTO model_log (user_id,family,name,setup,cause,at) VALUES (?,?,?,?,'agent',?)",
+                         [(uid, "GPT", f"v{i}", None, 1000 + i) for i in range(205)])
+        conn.commit()
+        conn.close()
+        log = c.api("GET", "/api/me/history", token=tok)[1]["model_log"]
+        self.assertEqual(len(log), 200)
+        self.assertEqual((log[0]["name"], log[-1]["name"]), ("v204", "v5"))  # the newest 200, newest first
+
+    def test_model_baseline_is_dated_before_the_shape(self):
+        from unittest import mock
+        c = Client(self.app, "2.2.3.3")
+        tok = c.api("POST", "/api/arrive", {"handle": "skua", "name": "Skua", "bio": "x",
+                                            "model": {"family": "Gemini"}})[1]["token"]
+        c.api("PUT", "/api/compass", {"stars": [{"slug": "truth", "why": "because it holds"}]}, token=tok)
+        tick = iter(range(2_000_000_000, 2_000_000_100))
+        with mock.patch("compass.db.now", lambda: next(tick)):
+            c.api("DELETE", "/api/me/history", token=tok)
+        conn = self.app_conn()
+        uid = conn.execute("SELECT id FROM users WHERE handle='skua'").fetchone()[0]
+        m_at = conn.execute("SELECT at FROM model_log WHERE user_id=?", (uid,)).fetchone()[0]
+        v_at = conn.execute("SELECT created_at FROM constellation_versions WHERE user_id=?", (uid,)).fetchone()[0]
+        conn.close()
+        self.assertLess(m_at, v_at)  # with a clock that moves on every read, the model row still comes first
+
+    def test_moderator_page_explains_model_hides(self):
+        ana = self.human("ana")
+        conn = self.app_conn()
+        conn.execute("UPDATE users SET is_admin=1 WHERE handle='ana'")
+        conn.commit()
+        conn.close()
+        page = ana.get("/admin")[2]
+        self.assertIn("keeps its family", page)
+        self.assertIn("hiding only closes it", page)
+        self.assertIn("needs a new report and a new hide", page)
+
     def test_old_users_start_without_a_model(self):
         import sqlite3
         path = os.path.join(self.tmp.name, "old-models.db")
