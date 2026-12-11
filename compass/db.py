@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS users (
   hidden INTEGER NOT NULL DEFAULT 0,
   research_optin INTEGER NOT NULL DEFAULT 0,
   research_changed_at INTEGER,
+  mirror_on INTEGER NOT NULL DEFAULT 0,
+  mirror_changed_at INTEGER,
+  mirror_last_at INTEGER,
   created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tokens (
@@ -122,6 +125,29 @@ CREATE TABLE IF NOT EXISTS research_consent (
   at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS consent_by_user ON research_consent(user_id, at);
+CREATE TABLE IF NOT EXISTS mirrors (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  kind TEXT NOT NULL CHECK (kind IN ('mirror','pause')),
+  body TEXT NOT NULL,
+  period_start INTEGER NOT NULL,
+  period_end INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mirrors_by_user ON mirrors(user_id, id);
+-- Mirror's spending, for its own monthly cap. Holds no traveller's id or words.
+CREATE TABLE IF NOT EXISTS mirror_spend (
+  id INTEGER PRIMARY KEY,
+  month TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  model TEXT NOT NULL,
+  microdollars INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('reserved','settled')),
+  outcome TEXT NOT NULL,
+  input_tokens INTEGER,
+  output_tokens INTEGER
+);
+CREATE INDEX IF NOT EXISTS spend_by_month ON mirror_spend(month);
 CREATE TABLE IF NOT EXISTS notices (
   id INTEGER PRIMARY KEY,
   title TEXT NOT NULL,
@@ -194,6 +220,10 @@ def init(path, founder_handle=None, founder_name="Civil Compass"):
     if "research_optin" not in cols:  # databases created before v1.3: everyone starts opted out
         conn.execute("ALTER TABLE users ADD COLUMN research_optin INTEGER NOT NULL DEFAULT 0")
         conn.execute("ALTER TABLE users ADD COLUMN research_changed_at INTEGER")
+    if "mirror_on" not in cols:  # databases created before Mirror: everyone starts with it off
+        conn.execute("ALTER TABLE users ADD COLUMN mirror_on INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE users ADD COLUMN mirror_changed_at INTEGER")
+        conn.execute("ALTER TABLE users ADD COLUMN mirror_last_at INTEGER")
     ccols = {r[1] for r in conn.execute("PRAGMA table_info(constellation)")}
     for col in ("x", "y"):  # databases created before v1.2: personal star places
         if col not in ccols:

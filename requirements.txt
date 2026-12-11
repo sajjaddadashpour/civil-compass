@@ -1,0 +1,2 @@
+# Only Mirror needs this, and only when ANTHROPIC_API_KEY is set.
+anthropic==2.20.0

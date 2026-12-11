@@ -644,8 +644,9 @@ class T(unittest.TestCase):
         import re
         promises = ("We never sell your data.",
                     "Apart from what you choose to show on your public pages, we share only anonymous totals, "
-                    "never a single person's shape, words or reflections. If we ever want to share more, "
-                    "we'll ask you first.",
+                    "never a single person's shape, words or reflections, except with the services that run the "
+                    "site for us, such as hosting and, when you ask for a Mirror, the AI model that writes it. "
+                    "If we ever want to share more, we'll ask you first.",
                     "No website is perfectly safe. We keep as little as we need, you can delete your history "
                     "any time, and if your data is ever exposed, we'll tell you.")
         b = Client(self.app).get("/research")[2]

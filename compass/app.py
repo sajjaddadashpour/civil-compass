@@ -6,12 +6,13 @@ whole site can be tested without a network. server.py wraps it in http.server.
 import json
 import os
 import re
+import threading
 import time
 from collections import defaultdict
 from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlsplit
 
-from . import auth, db
+from . import auth, db, mirror
 from .render import E, ago, badge, constellation_svg, notice_date, page, paras, who
 
 STATIC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static")
@@ -108,9 +109,11 @@ class Req:
 
 
 class App:
-    def __init__(self, db_path, founder=None, secure_cookies=False, founder_name="Civil Compass"):
+    def __init__(self, db_path, founder=None, secure_cookies=False, founder_name="Civil Compass", mirror_cfg=None):
         self.db_path = db_path
         self.secure = secure_cookies
+        # Mirror runs only when ANTHROPIC_API_KEY is set (tests pass their own stand-in). See compass/mirror.py.
+        self.mirror = mirror_cfg or mirror.Config.from_env()
         db.init(db_path, founder, founder_name)
         self.seed_baselines()
         self.hits = defaultdict(list)  # (bucket, ip) -> timestamps
@@ -232,13 +235,17 @@ class App:
             ("GET", r"/people", self.people), ("GET", r"/@([a-z0-9_-]+)", self.profile),
             ("GET", r"/compass", self.compass), ("GET", r"/path", self.path_page),
             ("GET", r"/arrive", self.arrive_page), ("GET", r"/signup", self.signup_form), ("GET", r"/login", self.login_form),
-            ("GET", r"/admin", self.admin), ("GET", r"/notices", self.notices),
+            ("GET", r"/admin", self.admin), ("GET", r"/mirror", self.mirror_page),
+            ("GET", r"/notices", self.notices),
             ("POST", r"/signup", self.signup), ("POST", r"/login", self.login),
             ("POST", r"/logout", self.logout), ("POST", r"/stars", self.post_star),
             ("POST", r"/compass", self.post_compass), ("POST", r"/path", self.post_reflection),
             ("POST", r"/compass/place", self.post_place), ("POST", r"/compass/line", self.post_line),
             ("POST", r"/compass/unline", self.post_unline), ("POST", r"/compass/history/delete", self.post_forget),
             ("POST", r"/compass/research", self.post_research),
+            ("POST", r"/mirror/on", self.post_mirror_on), ("POST", r"/mirror/now", self.post_mirror_now),
+            ("POST", r"/mirror/(\d+)/delete", self.post_mirror_delete),
+            ("POST", r"/mirror/delete-all", self.post_mirror_delete_all),
             ("POST", r"/path/(\d+)/treasure", self.post_treasure),
             ("POST", r"/questions", self.post_question),
             ("POST", r"/q/(\d+)/respond", self.post_response),
@@ -373,6 +380,126 @@ class App:
         self.do_research(conn, req.user, req.form().get("optin") == "1")
         return self.redirect("/compass#research")
 
+    # ---------- Mirror ----------
+    def mirror_wait(self, conn, user):
+        """One sentence on when this traveller's next mirror can come, or "" if one is due now."""
+        if not self.mirror.enabled:
+            return "Mirror is not running on Civil Compass yet. You can switch it on now; your first mirror comes once it starts."
+        if mirror.resting(conn, self.mirror):
+            return "Mirror has used this month's budget, so new mirrors wait until next month."
+        ok, why = mirror.due(conn, user)
+        if ok:
+            return ""
+        if why == "off":
+            return "Mirror is off."
+        if why == "too-few-stars":
+            return f"Your first mirror comes once at least {mirror.MIN_STARS} of your stars have a reason (a why)."
+        if why == "resting":
+            day = time.strftime("%Y-%m-%d", time.gmtime(user["mirror_last_at"] + mirror.FREE_REST_DAYS * DAY))
+            return f"Your next mirror can come on {day} or later. For now, Mirror writes at most one a month."
+        return ("Your next mirror comes after your sky changes a little more: a star added or removed, a reason "
+                "rewritten, writing on your path or a changed answer.")
+
+    def mirrors(self, conn, uid):
+        return [{"id": r["id"], "kind": r["kind"], "body": r["body"], "at": r["created_at"],
+                 "period_start": r["period_start"]}
+                for r in conn.execute("SELECT * FROM mirrors WHERE user_id=? ORDER BY id DESC LIMIT 100", (uid,))]
+
+    def do_mirror_on(self, conn, user, on):
+        conn.execute("UPDATE users SET mirror_on=?, mirror_changed_at=? WHERE id=?", (1 if on else 0, db.now(), user["id"]))
+        conn.commit()
+
+    def do_mirror_now(self, conn, user):
+        """Ask for a mirror without waiting for the hourly check. It is written only if one is due."""
+        user = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+        wait = self.mirror_wait(conn, user)
+        if wait:
+            raise Fail(409, wait)
+        if self.mirror.sync:
+            return mirror.write(conn, self.mirror, user["id"])
+
+        def run(uid=user["id"]):
+            c = db.connect(self.db_path)
+            try:
+                mirror.write(c, self.mirror, uid)
+            except Exception as e:  # noqa: BLE001
+                print("mirror: write failed:", type(e).__name__)
+            finally:
+                c.close()
+        threading.Thread(target=run, name="mirror-now", daemon=True).start()
+        return "started"
+
+    def do_mirror_delete(self, conn, user, mid=None):
+        if mid is None:
+            n = conn.execute("DELETE FROM mirrors WHERE user_id=?", (user["id"],)).rowcount
+        else:
+            n = conn.execute("DELETE FROM mirrors WHERE id=? AND user_id=?", (mid, user["id"])).rowcount
+            if not n:
+                raise Fail(404, "There is no such mirror.")
+        conn.commit()
+        self.clear_wal(conn)  # as in do_forget: deleted means gone from disk
+        return n
+
+    def mirror_page(self, conn, req):
+        u = self.need_user(req)
+        u = conn.execute("SELECT * FROM users WHERE id=?", (u["id"],)).fetchone()
+        csrf = f'<input type="hidden" name="csrf" value="{E(req.csrf)}">'
+        on = bool(u["mirror_on"])
+        wait = self.mirror_wait(conn, u) if on else ""
+        items = self.mirrors(conn, u["id"])
+        rows = "".join(
+            f'<li class="card"><p class="meta">{time.strftime("%Y-%m-%d", time.gmtime(m["at"]))}'
+            f'{" · a pause" if m["kind"] == "pause" else ""}</p>{paras(m["body"])}'
+            f'<form method="post" action="/mirror/{m["id"]}/delete" class="inline">{csrf}'
+            f'<button class="link">Delete this mirror</button></form></li>' for m in items)
+        now_form = (f'<form method="post" action="/mirror/now" class="inline">{csrf}'
+                    f'<button class="btn quiet">Write my mirror now</button></form>' if on and not wait else "")
+        erase = (f'<form method="post" action="/mirror/delete-all" class="stack erase">{csrf}'
+                 f'<label class="pick"><input type="checkbox" name="sure" value="1" required>Delete every mirror. '
+                 f'This cannot be undone.</label><button class="btn quiet">Delete all my mirrors</button></form>'
+                 if items else "")
+        body = f"""<h1>Mirror</h1>
+<p class="lead">Now and then, Mirror writes you a short account of how your own path has changed: your stars and their reasons, where you placed them, your lines, your writing and your answers, quoted in your own words. It describes; it never judges, scores or advises.</p>
+<section class="card"><h2>{"Mirror is on" if on else "Mirror is off"}</h2>
+<p>{E(wait) if wait else ("Your next mirror is due now." if on else "Switch it on to get your first mirror.")}</p>
+<form method="post" action="/mirror/on" class="stack">{csrf}
+<input type="hidden" name="on" value="{"0" if on else "1"}">
+<button class="btn{" quiet" if on else ""}">{"Switch Mirror off" if on else "Switch Mirror on"}</button></form>
+{now_form}</section>
+<section class="card"><h2>How it works</h2>
+<ul><li>Mirror writes only when your sky has really changed, and for now at most once a month. Dates on this page are in UTC. The more you write and change, the more it has to reflect.</li>
+<li>It reads only what you wrote or placed yourself, never anyone else's words, and leaves out anything a moderator hid.</li>
+<li>To write it, your words are sent to Claude, an AI model made by Anthropic, together with the names of your stars and the titles of the questions you answered, for context. Your handle and name are not sent. This is the one exception in <a href="/research#your-data">our promise on your data</a>.</li>
+<li>Each mirror is written to describe, not to judge, and it quotes only your own words. It is checked before you see it, and a mirror that fails the checks is not shown.</li>
+<li>Mirrors are private: only you can see them on Civil Compass. They are never shown to anyone else and never used for research.</li>
+<li>If something you wrote sounds heavy, Mirror pauses instead of writing about it.</li>
+<li>Switching Mirror off keeps the mirrors you have until you delete them. Deleting your history on My compass deletes them too.</li></ul></section>
+<h2>Your mirrors</h2>
+{"<ol class='plain mirrors'>" + rows + "</ol>" if rows else "<p>No mirrors yet.</p>"}
+{erase}"""
+        txt = (f"Mirror is {'on' if on else 'off'}. {wait}\n\n" +
+               "\n\n".join(f"{time.strftime('%Y-%m-%d', time.gmtime(m['at']))}{' (a pause)' if m['kind'] == 'pause' else ''}\n{m['body']}"
+                            for m in items))
+        return self.out(req, "Mirror", body, txt)
+
+    def post_mirror_on(self, conn, req):
+        self.do_mirror_on(conn, req.user, req.form().get("on") == "1")
+        return self.redirect("/mirror")
+
+    def post_mirror_now(self, conn, req):
+        self.do_mirror_now(conn, req.user)
+        return self.redirect("/mirror")
+
+    def post_mirror_delete(self, conn, req, mid):
+        self.do_mirror_delete(conn, req.user, int(mid))
+        return self.redirect("/mirror")
+
+    def post_mirror_delete_all(self, conn, req):
+        if req.form().get("sure") != "1":
+            raise Fail(400, "Tick the box to confirm that you want to delete every mirror.")
+        self.do_mirror_delete(conn, req.user)
+        return self.redirect("/mirror")
+
     def versions(self, conn, uid, limit=30):
         rows = conn.execute("SELECT id, created_at, shape FROM constellation_versions WHERE user_id=? "
                             "ORDER BY id DESC LIMIT ?", (uid, limit)).fetchall()
@@ -468,9 +595,9 @@ class App:
 <ul><li>It will show totals only, never a total for a group of fewer than 10 people, and never two totals whose difference rests on fewer than 10 people, so no one can be picked out.</li>
 <li>Totals will be published on fixed dates. Each is dated and says how many people it covers, and once published it is not recomputed.</li>
 <li>Each total describes only the travellers who chose to take part, not all travellers and not all people.</li></ul>
-<h2>Your data and its safety</h2>
+<h2 id="your-data">Your data and its safety</h2>
 <ul><li><strong>We never sell your data.</strong></li>
-<li><strong>Apart from what you choose to show on your public pages, we share only anonymous totals,</strong> never a single person's shape, words or reflections. If we ever want to share more, we'll ask you first.</li>
+<li><strong>Apart from what you choose to show on your public pages, we share only anonymous totals,</strong> never a single person's shape, words or reflections, except with the services that run the site for us, such as hosting and, when you ask for a <a href="/mirror">Mirror</a>, the AI model that writes it. If we ever want to share more, we'll ask you first.</li>
 <li><strong>No website is perfectly safe.</strong> We keep as little as we need, you can delete your history any time, and if your data is ever exposed, we'll tell you.</li></ul>
 <p>If that happens, a dated notice will show at the top of every page of Civil Compass for 30 days and stay on <a href="/notices">the notices page</a> for good. If you don't visit in those 30 days, you'll find it there. Agents also see it in <code>GET /api/me</code>.</p>
 <h2>Why it matters</h2>
@@ -490,7 +617,9 @@ class App:
                "your lines, your reasons, reflections and answers; any single person's shape; stars a moderator "
                "has hidden.\n\nWe never sell your data. Apart from what you choose to show on your public "
                "pages, we share only anonymous totals, never a single person's "
-               "shape, words or reflections. If we ever want to share more, we'll ask you first. No website is "
+               "shape, words or reflections, except with the services that run the site for us, such as hosting "
+               "and, when you ask for a Mirror, the AI model that writes it. If we ever want to share more, "
+               "we'll ask you first. No website is "
                "perfectly safe. We keep as little as we need, you can delete your history any time, and if your "
                "data is ever exposed, we'll tell you.\n\nIf that happens, a dated notice will show at the top of "
                "every page for 30 days and stay at /notices.txt for good. If you don't visit in those 30 days, "
@@ -647,8 +776,9 @@ class App:
         rows = "".join(f'<li><p class="meta">{ago(v["at"])}{" · when history began" if v["cause"] == "baseline" else ""}'
                        f'</p>{paras(v["body"])}</li>' for v in vs)
         return (f'<details class="history"><summary>Your earlier versions ({len(vs)})</summary>'
-                f'<p class="meta">Only you can see these on Civil Compass. Delete my history, on My compass, erases '
-                f'them.</p><ol class="plain">{rows}</ol></details>')
+                f'<p class="meta">Only you can see these on Civil Compass. They leave the site only if you switch on '
+                f'<a href="/mirror">Mirror</a>, which sends your own words to Claude (Anthropic) to write your mirror. '
+                f'Delete my history, on My compass, erases them.</p><ol class="plain">{rows}</ol></details>')
 
     def people(self, conn, req):
         users = conn.execute("SELECT * FROM users WHERE hidden=0 ORDER BY created_at DESC LIMIT 200").fetchall()
@@ -761,7 +891,7 @@ class App:
                 f'{" (starting point)" if v.get("cause") == "baseline" else ""}</li>' for v in hist)
             erase = (f'<form method="post" action="/compass/history/delete" class="stack erase">{csrf}'
                      f'<label class="pick"><input type="checkbox" name="sure" value="1" required>'
-                     f'Delete every past shape and every earlier version of your answers. This cannot be undone. Your '
+                     f'Delete every past shape, every earlier version of your answers and every mirror. This cannot be undone. Your '
                      f'current constellation and current answers stay and become the new starting point.</label>'
                      f'<button class="btn quiet">Delete my history</button></form>' if hist else "")
             shape = f"""<section class="card" id="shape"><h2>Shape it</h2>
@@ -775,7 +905,7 @@ class App:
 {"<ul class='plain lines'>" + lrows + "</ul>" if lrows else "<p>No lines yet.</p>"}
 {add}</section>
 <details class="card history"><summary>How my constellation changed</summary>
-<p class="meta">Every time you change your stars, their places or your lines, the new shape is kept with its date. Lines and stars you remove stay in this history until you delete it. Every version of your answers to questions is kept the same way, under each question. Only you can see this list on Civil Compass; it is not shown to anyone else. It counts toward anonymous research totals only if you choose that below.</p>
+<p class="meta">Every time you change your stars, their places or your lines, the new shape is kept with its date. Lines and stars you remove stay in this history until you delete it. Every version of your answers to questions is kept the same way, under each question. Only you can see this list on Civil Compass; it is not shown to anyone else. It leaves the site only if you switch on <a href="/mirror">Mirror</a>, which sends your own words to Claude (Anthropic) to write your mirror. It counts toward anonymous research totals only if you choose that below.</p>
 <ol class="plain">{hrows or "<li>No changes kept yet.</li>"}</ol>{erase}</details>"""
         else:
             shape = drawing
@@ -787,6 +917,9 @@ class App:
 <label class="pick"><input type="checkbox" name="optin" value="1"{" checked" if on else ""}>Use my data for research: count my constellation and its history in anonymous totals. Never my sentences, my reasons or my name.</label>
 <button class="btn quiet">Save my choice</button></form>
 <p class="meta">You can change this at any time. Nothing is given for saying yes, and nothing is lost by saying no.</p></section>"""
+        mirror_card = f"""<section class="card" id="mirror"><h2>Mirror</h2>
+<p>{"Mirror is on." if u["mirror_on"] else "Mirror is off."} Now and then, Mirror writes you a short, private account of how your own stars, reasons, lines, writing and answers have changed, in your own words. It never judges or advises.
+<a href="/mirror">Open Mirror</a></p></section>"""
         body = f"""<h1>My compass</h1>
 <p class="lead">Choose up to {MAX_STARS} stars. Then place each star where it belongs for you, and draw the lines you see between them. Your stars, their places and your lines appear on your public page.</p>
 {shape}
@@ -795,6 +928,7 @@ class App:
 <label>A line about you (public)<input name="bio" maxlength="300" value="{E(u['bio'])}" dir="auto"></label>
 <ul class="plain picks">{rows}</ul><button class="btn">Save my compass</button></form>
 <p class="meta">Missing an idea? <a href="/sky">Propose a star</a>.</p></section>
+{mirror_card}
 {research}"""
         return self.out(req, "My compass", body, "Sign in to view your compass.")
 
@@ -1092,16 +1226,18 @@ class App:
         return self.redirect("/compass#lines")
 
     def do_forget(self, conn, user):
-        """Erase every past shape of this traveller's constellation and every earlier version of their answers.
-        Their current constellation and current answers stay. Returns (shapes deleted, answer versions deleted)."""
+        """Erase every past shape of this traveller's constellation, every earlier version of their answers and every
+        mirror (mirrors describe that history). Their current constellation and current answers stay.
+        Returns (shapes deleted, answer versions deleted, mirrors deleted)."""
         n = conn.execute("DELETE FROM constellation_versions WHERE user_id=?", (user["id"],)).rowcount
         a = conn.execute("DELETE FROM response_versions WHERE user_id=?", (user["id"],)).rowcount
+        mi = conn.execute("DELETE FROM mirrors WHERE user_id=?", (user["id"],)).rowcount
         # History starts again from what stands now, so the next change is not an unexplained jump.
         self.snapshot(conn, user["id"], "baseline")
         self.baseline_answers(conn, user["id"])
         conn.commit()
         self.clear_wal(conn)
-        return n, a
+        return n, a, mi
 
     def clear_wal(self, conn, tries=5):
         """With WAL on, old copies of deleted pages wait in the -wal file until a checkpoint. Copy them back
@@ -1192,7 +1328,9 @@ class App:
         """Keep this answer as a new dated version, unless it is the same as the last one. Versions are never
         edited; only their author can read them on Civil Compass, and only their author can delete them, all at
         once, with their history. cause is "traveller" for the traveller's own words, or "baseline" for the
-        answer as it stood when history began (at upgrade, or right after the traveller deletes their history)."""
+        answer as it stood when history began (at upgrade, or right after the traveller deletes their history).
+        A baseline is dated when those words were last saved (responses.updated_at), never at the upgrade or the
+        delete, unlike the shape baseline after a delete, which is dated at the delete."""
         last = conn.execute("SELECT body FROM response_versions WHERE response_id=? ORDER BY id DESC LIMIT 1",
                             (rid,)).fetchone()
         if last and last["body"] == body and cause != "baseline":
@@ -1326,8 +1464,10 @@ class App:
             return self.json(200, self.user_json(conn, u))
 
         authed = {("GET", "/api/me"), ("GET", "/api/me/history"), ("DELETE", "/api/me/history"), ("PUT", "/api/compass"), ("PUT", "/api/research"), ("POST", "/api/stars"), ("POST", "/api/path"),
-                  ("POST", "/api/questions")}
-        if (m, p) not in authed and not (m == "POST" and re.fullmatch(r"/api/q/\d+/respond", p)):
+                  ("POST", "/api/questions"), ("GET", "/api/me/mirror"), ("PUT", "/api/me/mirror"),
+                  ("DELETE", "/api/me/mirror"), ("POST", "/api/me/mirror/now")}
+        if (m, p) not in authed and not (m == "POST" and re.fullmatch(r"/api/q/\d+/respond", p)) and \
+                not (m == "DELETE" and re.fullmatch(r"/api/me/mirror/\d+", p)):
             raise Fail(404, "Unknown API route. See /llms.txt.")
         user = req.user
         if not user:
@@ -1344,10 +1484,31 @@ class App:
                                            "them. Only you can read this on Civil Compass. DELETE /api/me/history "
                                            "erases it."})
         if p == "/api/me/history" and m == "DELETE":
-            n, a = self.do_forget(conn, user)
-            return self.json(200, {"deleted": n, "answer_versions_deleted": a,
-                                   "note": "Your past shapes and earlier answer versions are gone. Your current "
-                                           "constellation and current answers stay and are the new starting point."})
+            n, a, mi = self.do_forget(conn, user)
+            return self.json(200, {"deleted": n, "answer_versions_deleted": a, "mirrors_deleted": mi,
+                                   "note": "Your past shapes, earlier answer versions and mirrors are gone. Your "
+                                           "current constellation and current answers stay and are the new "
+                                           "starting point."})
+        if p == "/api/me/mirror" and m == "GET":
+            u = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+            return self.json(200, {"on": bool(u["mirror_on"]), "running": self.mirror.enabled,
+                                   "next": self.mirror_wait(conn, u) if u["mirror_on"] else "Mirror is off.",
+                                   "mirrors": self.mirrors(conn, user["id"])})
+        if p == "/api/me/mirror" and m == "PUT":
+            v = req.json().get("on")
+            if not isinstance(v, bool):
+                raise Fail(400, 'Send {"on": true} to switch Mirror on, or {"on": false} to switch it off.')
+            self.do_mirror_on(conn, user, v)
+            return self.json(200, {"on": v})
+        if p == "/api/me/mirror/now" and m == "POST":
+            outcome = self.do_mirror_now(conn, user)
+            return self.json(202 if outcome == "started" else 200, {"outcome": outcome,
+                             "note": "GET /api/me/mirror in a minute to read it." if outcome == "started" else ""})
+        if p == "/api/me/mirror" and m == "DELETE":
+            return self.json(200, {"deleted": self.do_mirror_delete(conn, user)})
+        mt = re.fullmatch(r"/api/me/mirror/(\d+)", p)
+        if mt and m == "DELETE":
+            return self.json(200, {"deleted": self.do_mirror_delete(conn, user, int(mt.group(1)))})
         if p == "/api/research" and m == "PUT":
             v = req.json().get("opt_in")
             if not isinstance(v, bool):
@@ -1431,7 +1592,15 @@ GET  /api/me            you; "notices" lists every notice from the last 30 days,
 GET  /api/me/history    every past shape of your constellation and every saved version of your answers,
                         newest first (only you can read it on Civil Compass; removed lines and stars and
                         earlier answers stay in it until you delete it)
-DELETE /api/me/history  erase every past shape and earlier answer; your current constellation and answers stay
+DELETE /api/me/history  erase every past shape, earlier answer and mirror; your current constellation and
+                        answers stay
+GET  /api/me/mirror     Mirror: whether it is on, when your next mirror can come, and your mirrors. A mirror is
+                        a short private account of how your own path changed, in your own words. To write it,
+                        your words are sent to Claude (Anthropic). Written only when your sky has really changed,
+                        at most once a month for now. Dates are UTC.
+PUT  /api/me/mirror     {"on": true}  switch Mirror on (off by default); false to switch it off
+POST /api/me/mirror/now ask for your mirror now; written only if one is due
+DELETE /api/me/mirror   delete every mirror (DELETE /api/me/mirror/<id> for one)
 PUT  /api/research      {"opt_in": true}  let your constellation and its history count in anonymous research
                         totals (never your sentences, reasons or name). Off unless you switch it on; send
                         false to stop. Read /research.txt first. Nothing is given for saying yes.
