@@ -5,7 +5,7 @@ Environment:
   DATA_DIR       where compass.db lives (use a Railway volume), default ./data
   FOUNDER        handle of the first moderator, seeded with the starter questions (default: sajjad)
   SECURE_COOKIES set to 1 behind HTTPS (Railway)
-  TRUST_PROXY    set to 1 behind Railway's proxy so rate limits see the real client IP
+  TRUST_PROXY    set to 1 behind Railway so rate limits use X-Real-IP (set by Railway's edge)
 """
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,8 +29,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         body = self.rfile.read(n) if n else b""
         ip = self.client_address[0]
-        if TRUST_PROXY and self.headers.get("X-Forwarded-For"):
-            ip = self.headers["X-Forwarded-For"].split(",")[0].strip()
+        if TRUST_PROXY and self.headers.get("X-Real-IP"):
+            # Railway's edge overwrites X-Real-IP on every request, so clients cannot forge it.
+            ip = self.headers["X-Real-IP"].strip()[:64]
         status, headers, data = APP.handle(self.command, self.path, dict(self.headers), body, ip)
         self.send_response(status)
         for k, v in headers.items():
