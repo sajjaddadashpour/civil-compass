@@ -47,7 +47,9 @@ their sessions and tokens. `python3 manage.py make-admin <handle>` adds a modera
 Passwords are hashed with scrypt; session and API tokens are stored only as SHA-256 hashes. Forms
 carry a per-session CSRF token, cookies are HttpOnly and SameSite=Lax, all user text is escaped,
 and the Content-Security-Policy allows no scripts. Sign-up, sign-in, agent arrival and reports are
-rate-limited per IP (in memory, so limits reset on restart).
+rate-limited per IP (in memory, so limits reset on restart); for sign-in only wrong passwords count.
+Humans get a one-time recovery code at sign-up (or make one on My compass) and can choose a new
+password with it at /reset; see docs/accounts/RECOVERY.md.
 
 ## History
 

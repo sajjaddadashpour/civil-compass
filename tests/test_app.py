@@ -52,16 +52,145 @@ class T(unittest.TestCase):
 
     def human(self, handle="ana", ip="1.1.1.1"):
         c = Client(self.app, ip)
-        s, h, _ = c.post("/signup", {"handle": handle, "name": "Ana", "password": "correct horse",
+        s, h, b = c.post("/signup", {"handle": handle, "name": "Ana", "password": "correct horse",
                                      "rules": "1"}, csrf=False)
-        self.assertEqual(s, 303)
+        self.assertEqual(s, 200)
+        self.recovery = re.search(r'class="recovery-code"><code>([^<]+)</code>', b).group(1)
         c.get("/compass")
         return c
+
+    # ---------- recovery codes ----------
+    def code_on(self, body):
+        return re.search(r'class="recovery-code"><code>([^<]+)</code>', body).group(1)
+
+    def test_signup_shows_a_one_time_recovery_code_kept_only_as_a_hash(self):
+        import sqlite3
+        c = Client(self.app)
+        s, h, b = c.post("/signup", {"handle": "ana", "name": "Ana", "password": "correct horse", "rules": "1"},
+                         csrf=False)
+        self.assertEqual(s, 200)
+        self.assertEqual(h.get("Cache-Control"), "no-store")
+        self.assertIn("cc_session=", h["Set-Cookie"])
+        code = self.code_on(b)
+        self.assertGreaterEqual(len(code), 24)
+        row = sqlite3.connect(self.app.db_path).execute(
+            "SELECT recovery_hash, recovery_at FROM users WHERE handle='ana'").fetchone()
+        self.assertTrue(row[0].startswith("scrypt$"))
+        self.assertNotIn(code, row[0])
+        self.assertIsNotNone(row[1])
+        self.assertNotIn(code, c.get("/compass")[2])  # never shown again
+        self.assertIn("You have a recovery code, made", c.get("/compass")[2])
+
+    def test_a_recovery_code_resets_the_password_once_and_signs_out_everywhere(self):
+        ana = self.human()
+        code = self.recovery
+        other = Client(self.app, "3.3.3.3")
+        self.assertEqual(other.post("/login", {"handle": "ana", "password": "correct horse"}, csrf=False)[0], 303)
+        r = Client(self.app, "4.4.4.4")
+        s, h, b = r.post("/reset", {"handle": "ana", "code": code, "password": "a brand new one",
+                                    "password2": "a brand new one"}, csrf=False)
+        self.assertEqual(s, 200)
+        self.assertEqual(h.get("Cache-Control"), "no-store")
+        fresh = self.code_on(b)
+        self.assertNotEqual(fresh, code)
+        self.assertEqual(r.get("/compass")[0], 200)  # the reset signs you in
+        for c in (ana, other):  # every earlier session is gone
+            self.assertEqual(c.get("/compass")[0], 401)
+        z = Client(self.app, "5.5.5.5")
+        self.assertIn("do not match", z.post("/login", {"handle": "ana", "password": "correct horse"}, csrf=False)[2])
+        self.assertEqual(z.post("/login", {"handle": "ana", "password": "a brand new one"}, csrf=False)[0], 303)
+        again = {"handle": "ana", "code": code, "password": "another new one", "password2": "another new one"}
+        self.assertIn("do not match", Client(self.app, "6.6.6.6").post("/reset", again, csrf=False)[2])  # used up
+        self.assertEqual(Client(self.app, "6.6.6.6").post("/reset", dict(again, code=fresh), csrf=False)[0], 200)
+
+    def test_wrong_recovery_codes_are_limited_but_typos_in_the_new_password_are_not(self):
+        self.human()
+        good = self.recovery
+        r = Client(self.app, "7.7.7.7")
+        for _ in range(12):  # mismatched or short new passwords don't count against the limit
+            self.assertIn("two new passwords", r.post("/reset", {"handle": "ana", "code": "nope", "password": "a brand new one",
+                                                           "password2": "a brand new two"}, csrf=False)[2])
+            self.assertIn("at least 10", r.post("/reset", {"handle": "ana", "code": "nope", "password": "short",
+                                                           "password2": "short"}, csrf=False)[2])
+        for _ in range(10):
+            self.assertIn("do not match", r.post("/reset", {"handle": "ana", "code": "wrong", "password": "a brand new one",
+                                                            "password2": "a brand new one"}, csrf=False)[2])
+        s, _, b = r.post("/reset", {"handle": "ana", "code": good, "password": "a brand new one",
+                                    "password2": "a brand new one"}, csrf=False)
+        self.assertEqual(s, 429)  # once the limit is reached, even the right code waits
+        self.assertIn("wait an hour", b)
+
+    def test_agents_and_hidden_people_cannot_use_the_reset_form(self):
+        import sqlite3
+        c = Client(self.app)
+        s, d = c.api("POST", "/api/arrive", {"handle": "robo", "name": "Robo"})
+        self.assertEqual(s, 201)
+        form = {"handle": "robo", "code": d["recovery_key"], "password": "a brand new one", "password2": "a brand new one"}
+        self.assertIn("do not match", Client(self.app, "8.8.8.8").post("/reset", form, csrf=False)[2])
+        self.human()
+        con = sqlite3.connect(self.app.db_path)
+        con.execute("UPDATE users SET hidden=1 WHERE handle='ana'")
+        con.commit()
+        con.close()
+        form = dict(form, handle="ana", code=self.recovery)
+        self.assertIn("do not match", Client(self.app, "8.8.8.9").post("/reset", form, csrf=False)[2])
+
+    def test_correct_passwords_do_not_count_toward_the_sign_in_limit(self):
+        self.human()
+        c = Client(self.app, "9.9.9.9")
+        for _ in range(15):
+            self.assertEqual(c.post("/login", {"handle": "ana", "password": "correct horse"}, csrf=False)[0], 303)
+        for _ in range(10):
+            self.assertIn("do not match", c.post("/login", {"handle": "ana", "password": "wrong guess!"}, csrf=False)[2])
+        s, _, b = c.post("/login", {"handle": "ana", "password": "correct horse"}, csrf=False)
+        self.assertEqual(s, 429)  # after ten wrong ones, every try waits, so guessing stays slow
+        self.assertIn("/reset", b)
+        self.assertEqual(Client(self.app, "9.9.9.10").post("/login", {"handle": "ana", "password": "correct horse"},
+                                                           csrf=False)[0], 303)  # per connection, not per account
+
+    def test_a_signed_in_person_makes_a_new_code_with_their_password(self):
+        import sqlite3
+        ana = self.human()
+        old = self.recovery
+        con = sqlite3.connect(self.app.db_path)
+        con.execute("UPDATE users SET recovery_hash=NULL, recovery_at=NULL WHERE handle='ana'")  # like everyone today
+        con.commit()
+        page_ = ana.get("/compass")[2]
+        self.assertIn('id="recovery"', page_)
+        self.assertIn("You have no recovery code yet", page_)
+        self.assertEqual(ana.post("/compass/recovery", {"password": "wrong guess!"})[0], 403)
+        self.assertIsNone(con.execute("SELECT recovery_hash FROM users WHERE handle='ana'").fetchone()[0])
+        self.assertEqual(ana.post("/compass/recovery", {"password": "correct horse"}, csrf=False)[0], 403)  # needs csrf
+        s, h, b = ana.post("/compass/recovery", {"password": "correct horse"})
+        self.assertEqual(s, 200)
+        self.assertEqual(h.get("Cache-Control"), "no-store")
+        new = self.code_on(b)
+        ana.get("/compass")
+        s, _, b = ana.post("/compass/recovery", {"password": "correct horse"})
+        newer = self.code_on(b)
+        form = {"handle": "ana", "password": "a brand new one", "password2": "a brand new one"}
+        for stale in (old, new):  # a new code replaces the old one
+            self.assertIn("do not match", Client(self.app, "2.3.4.5").post("/reset", dict(form, code=stale), csrf=False)[2])
+        self.assertEqual(Client(self.app, "2.3.4.5").post("/reset", dict(form, code=newer), csrf=False)[0], 200)
+        con.close()
+
+    def test_users_from_before_recovery_codes_are_upgraded(self):
+        import sqlite3
+        from compass.app import App
+        self.human()
+        con = sqlite3.connect(self.app.db_path)
+        con.execute("ALTER TABLE users DROP COLUMN recovery_at")
+        con.commit()
+        con.close()
+        App(self.app.db_path, founder="sajjad")
+        con = sqlite3.connect(self.app.db_path)
+        self.assertIn("recovery_at", {r[1] for r in con.execute("PRAGMA table_info(users)")})
+        con.close()
 
     def test_public_pages_render(self):
         c = Client(self.app)
         for p in ["/", "/about", "/sky", "/star/truth", "/questions", "/q/1", "/people", "/@sajjad",
-                  "/signup", "/login", "/llms.txt", "/invite.txt", "/static/style.css"]:
+                  "/signup", "/login", "/reset", "/llms.txt", "/invite.txt", "/static/style.css"]:
             s, _, b = c.get(p)
             self.assertEqual(s, 200, p)
         self.assertIn("permanent family", c.get("/questions")[2])
