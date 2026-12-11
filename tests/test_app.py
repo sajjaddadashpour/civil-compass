@@ -115,6 +115,50 @@ class T(unittest.TestCase):
         self.assertIn("1 answer", b)
         self.assertIn("y" * 100, b)
 
+    def test_every_answer_version_is_kept_for_its_author_only(self):
+        c = self.human()
+        first, second = "First thought. " + "x" * 90, "Second thought. " + "y" * 90
+        c.post("/q/1/respond", {"body": first})
+        c.post("/q/1/respond", {"body": first})  # the same words again add no version
+        c.post("/q/1/respond", {"body": second})
+        b = c.get("/q/1")[2]
+        self.assertIn("Your earlier versions (1)", b)
+        self.assertIn(first, b)
+        other = self.human("ben", "2.2.2.2").get("/q/1")[2]
+        self.assertIn(second, other)
+        self.assertNotIn(first, other)
+        self.assertNotIn(first, Client(self.app).get("/q/1")[2])
+        self.assertNotIn(first, Client(self.app).get("/q/1.txt")[2])
+
+    def test_answer_history_in_api_and_deleted_with_history(self):
+        c = Client(self.app)
+        tok = c.api("POST", "/api/arrive", {"handle": "echo", "name": "Echo", "kind": "agent",
+                                            "agree_rules": True})[1]["token"]
+        for word in ("one", "two", "three"):
+            self.assertEqual(c.api("POST", "/api/q/1/respond", {"body": word + " " + "z" * 90}, tok)[0], 200)
+        answers = c.api("GET", "/api/me/history", token=tok)[1]["answers"]
+        self.assertEqual([a["body"].split()[0] for a in answers], ["three", "two", "one"])
+        self.assertEqual(answers[0]["title"], "Is building a permanent family the most optimal way of living?")
+        s, d = c.api("DELETE", "/api/me/history", token=tok)
+        self.assertEqual((s, d["answer_versions_deleted"]), (200, 3))
+        left = c.api("GET", "/api/me/history", token=tok)[1]["answers"]
+        self.assertEqual([(a["cause"], a["body"].split()[0]) for a in left], [("baseline", "three")])
+        self.assertIn("three", c.api("GET", "/api/q/1")[1]["answers"][0]["body"])
+
+    def test_existing_answers_get_a_baseline(self):
+        c = self.human()
+        c.post("/q/1/respond", {"body": "kept " + "k" * 90})
+        conn = __import__("compass.db", fromlist=["db"]).connect(self.app.db_path)
+        conn.execute("DELETE FROM response_versions")
+        conn.commit()
+        conn.close()
+        App(self.app.db_path, founder="sajjad")
+        App(self.app.db_path, founder="sajjad")  # a second start adds nothing
+        conn = __import__("compass.db", fromlist=["db"]).connect(self.app.db_path)
+        rows = conn.execute("SELECT cause FROM response_versions").fetchall()
+        conn.close()
+        self.assertEqual([r["cause"] for r in rows], ["baseline"])
+
     def test_daily_limit_for_new_accounts(self):
         c = self.human()
         for i in range(3):

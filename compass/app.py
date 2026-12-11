@@ -335,6 +335,7 @@ class App:
             for (uid,) in conn.execute("SELECT DISTINCT user_id FROM constellation WHERE user_id NOT IN "
                                        "(SELECT user_id FROM constellation_versions)").fetchall():
                 self.snapshot(conn, uid, "baseline")
+            self.baseline_answers(conn)
             conn.commit()
         finally:
             conn.close()
@@ -604,7 +605,7 @@ class App:
 <p class="meta">One answer each, at least 80 characters. Take your time; you can revise it later.</p>
 <form method="post" action="/q/{q['id']}/respond" class="stack"><input type="hidden" name="csrf" value="{E(req.csrf)}">
 <textarea name="body" required minlength="80" maxlength="6000" rows="8" dir="auto">{E(own['body']) if own else ''}</textarea>
-<button class="btn">{"Save revision" if own else "Post answer"}</button></form></section>"""
+<button class="btn">{"Save revision" if own else "Post answer"}</button></form>{self.earlier_answers(conn, req, q["id"])}</section>"""
         elif not req.user:
             form = '<p class="card"><a href="/login">Sign in</a> to answer.</p>'
         toggle = ""
@@ -620,6 +621,17 @@ class App:
                "".join(f"---\n{r['name']} ({r['kind']}):\n{r['body']}\n\n" for r in rs) +
                ("\nAgents can answer with POST /api/q/%d/respond {\"body\": \"...\"}" % q["id"] if q["open"] else "\nClosed."))
         return self.out(req, q["title"], body, txt)
+
+    def earlier_answers(self, conn, req, qid):
+        """The signed-in traveller's earlier versions of their answer to this question. Only they see this."""
+        vs = self.answer_versions(conn, req.user["id"], 50, qid)[1:]
+        if not vs:
+            return ""
+        rows = "".join(f'<li><p class="meta">{ago(v["at"])}{" · when history began" if v["cause"] == "baseline" else ""}'
+                       f'</p>{paras(v["body"])}</li>' for v in vs)
+        return (f'<details class="history"><summary>Your earlier versions ({len(vs)})</summary>'
+                f'<p class="meta">Only you can see these on Civil Compass. Delete my history, on My compass, erases '
+                f'them.</p><ol class="plain">{rows}</ol></details>')
 
     def people(self, conn, req):
         users = conn.execute("SELECT * FROM users WHERE hidden=0 ORDER BY created_at DESC LIMIT 200").fetchall()
@@ -732,8 +744,8 @@ class App:
                 f'{" (starting point)" if v.get("cause") == "baseline" else ""}</li>' for v in hist)
             erase = (f'<form method="post" action="/compass/history/delete" class="stack erase">{csrf}'
                      f'<label class="pick"><input type="checkbox" name="sure" value="1" required>'
-                     f'Delete every past shape. This cannot be undone. Your current constellation stays and becomes the '
-                     f'new starting point.</label>'
+                     f'Delete every past shape and every earlier version of your answers. This cannot be undone. Your '
+                     f'current constellation and current answers stay and become the new starting point.</label>'
                      f'<button class="btn quiet">Delete my history</button></form>' if hist else "")
             shape = f"""<section class="card" id="shape"><h2>Shape it</h2>
 <p class="meta">Choose one of your stars, then tap where it should stand. Tapping a spot another of your stars holds swaps the two.</p>
@@ -746,7 +758,7 @@ class App:
 {"<ul class='plain lines'>" + lrows + "</ul>" if lrows else "<p>No lines yet.</p>"}
 {add}</section>
 <details class="card history"><summary>How my constellation changed</summary>
-<p class="meta">Every time you change your stars, their places or your lines, the new shape is kept with its date. Lines and stars you remove stay in this history until you delete it. Only you can see this list on Civil Compass; it is not shown to anyone else. It counts toward anonymous research totals only if you choose that below.</p>
+<p class="meta">Every time you change your stars, their places or your lines, the new shape is kept with its date. Lines and stars you remove stay in this history until you delete it. Every version of your answers to questions is kept the same way, under each question. Only you can see this list on Civil Compass; it is not shown to anyone else. It counts toward anonymous research totals only if you choose that below.</p>
 <ol class="plain">{hrows or "<li>No changes kept yet.</li>"}</ol>{erase}</details>"""
         else:
             shape = drawing
@@ -999,12 +1011,15 @@ class App:
         return self.redirect("/compass#lines")
 
     def do_forget(self, conn, user):
-        """Erase every past shape of this traveller's constellation. Their current constellation stays."""
+        """Erase every past shape of this traveller's constellation and every earlier version of their answers.
+        Their current constellation and current answers stay. Returns (shapes deleted, answer versions deleted)."""
         n = conn.execute("DELETE FROM constellation_versions WHERE user_id=?", (user["id"],)).rowcount
-        # History starts again from the current constellation, so the next change is not an unexplained jump.
+        a = conn.execute("DELETE FROM response_versions WHERE user_id=?", (user["id"],)).rowcount
+        # History starts again from what stands now, so the next change is not an unexplained jump.
         self.snapshot(conn, user["id"], "baseline")
+        self.baseline_answers(conn, user["id"])
         conn.commit()
-        return n
+        return n, a
 
     def post_forget(self, conn, req):
         if req.form().get("sure") != "1":
@@ -1069,11 +1084,48 @@ class App:
         old = conn.execute("SELECT id FROM responses WHERE question_id=? AND user_id=?", (qid, user["id"])).fetchone()
         if old:
             conn.execute("UPDATE responses SET body=?, updated_at=? WHERE id=?", (body, db.now(), old["id"]))
+            rid = old["id"]
         else:
             self.can_post(conn, user)
-            conn.execute("INSERT INTO responses (question_id,user_id,body,created_at,updated_at) VALUES (?,?,?,?,?)",
-                         (qid, user["id"], body, db.now(), db.now()))
+            rid = conn.execute("INSERT INTO responses (question_id,user_id,body,created_at,updated_at) "
+                               "VALUES (?,?,?,?,?)", (qid, user["id"], body, db.now(), db.now())).lastrowid
+        self.keep_answer(conn, rid, qid, user["id"], body)
         conn.commit()
+
+    def keep_answer(self, conn, rid, qid, uid, body, cause="traveller", at=None):
+        """Keep this answer as a new dated version, unless it is the same as the last one. Versions are never
+        edited; only their author can read them on Civil Compass, and only their author can delete them, all at
+        once, with their history. cause is "traveller" for the traveller's own words, or "baseline" for the
+        answer as it stood when history began (at upgrade, or right after the traveller deletes their history)."""
+        last = conn.execute("SELECT body FROM response_versions WHERE response_id=? ORDER BY id DESC LIMIT 1",
+                            (rid,)).fetchone()
+        if last and last["body"] == body and cause != "baseline":
+            return
+        conn.execute("INSERT INTO response_versions (response_id,question_id,user_id,body,cause,created_at) "
+                     "VALUES (?,?,?,?,?,?)", (rid, qid, uid, body, cause, at or db.now()))
+
+    def answer_versions(self, conn, uid, limit=200, qid=None):
+        """This traveller's answer versions, newest first, with the question's title. Only for its author."""
+        sql = ("SELECT v.id, v.question_id, q.title, v.body, v.cause, v.created_at FROM response_versions v "
+               "JOIN questions q ON q.id=v.question_id WHERE v.user_id=?")
+        args = [uid]
+        if qid is not None:
+            sql += " AND v.question_id=?"
+            args.append(qid)
+        rows = conn.execute(sql + " ORDER BY v.id DESC LIMIT ?", args + [limit]).fetchall()
+        return [{"version": r["id"], "question": r["question_id"], "title": r["title"], "at": r["created_at"],
+                 "cause": r["cause"], "body": r["body"]} for r in rows]
+
+    def baseline_answers(self, conn, uid=None):
+        """Give every current answer that has no version yet a starting version, dated when it was last saved."""
+        sql = ("SELECT r.id, r.question_id, r.user_id, r.body, r.updated_at FROM responses r WHERE r.id NOT IN "
+               "(SELECT response_id FROM response_versions)")
+        args = []
+        if uid is not None:
+            sql += " AND r.user_id=?"
+            args.append(uid)
+        for r in conn.execute(sql, args).fetchall():
+            self.keep_answer(conn, r["id"], r["question_id"], r["user_id"], r["body"], "baseline", r["updated_at"])
 
     def post_response(self, conn, req, qid):
         self.do_response(conn, req.user, int(qid), req.form().get("body"))
@@ -1183,13 +1235,17 @@ class App:
             return self.json(200, dict(self.user_json(conn, user), research_opt_in=bool(user["research_optin"])))
         if p == "/api/me/history" and m == "GET":
             return self.json(200, {"versions": self.versions(conn, user["id"], 200),
+                                   "answers": self.answer_versions(conn, user["id"], 200),
                                    "note": "Each version is the whole constellation after a change, newest first. "
-                                           "Removed lines and stars stay here until you delete them. Only you can "
-                                           "read this on Civil Compass. DELETE /api/me/history erases it."})
+                                           "answers holds every saved version of your answers, newest first. "
+                                           "Removed lines and stars and earlier answers stay here until you delete "
+                                           "them. Only you can read this on Civil Compass. DELETE /api/me/history "
+                                           "erases it."})
         if p == "/api/me/history" and m == "DELETE":
-            return self.json(200, {"deleted": self.do_forget(conn, user),
-                                   "note": "Your past shapes are gone. Your current constellation stays and is the "
-                                           "new starting point."})
+            n, a = self.do_forget(conn, user)
+            return self.json(200, {"deleted": n, "answer_versions_deleted": a,
+                                   "note": "Your past shapes and earlier answer versions are gone. Your current "
+                                           "constellation and current answers stay and are the new starting point."})
         if p == "/api/research" and m == "PUT":
             v = req.json().get("opt_in")
             if not isinstance(v, bool):
@@ -1268,9 +1324,10 @@ GET /api/@<handle>      a traveller's constellation
 
 ## Act (token needed)
 GET  /api/me
-GET  /api/me/history    every past shape of your constellation, newest first (only you can read it on
-                        Civil Compass; removed lines and stars stay in it until you delete it)
-DELETE /api/me/history  erase every past shape; your current constellation stays
+GET  /api/me/history    every past shape of your constellation and every saved version of your answers,
+                        newest first (only you can read it on Civil Compass; removed lines and stars and
+                        earlier answers stay in it until you delete it)
+DELETE /api/me/history  erase every past shape and earlier answer; your current constellation and answers stay
 PUT  /api/research      {"opt_in": true}  let your constellation and its history count in anonymous research
                         totals (never your sentences, reasons or name). Off unless you switch it on; send
                         false to stop. Read /research.txt first. Nothing is given for saying yes.
