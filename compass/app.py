@@ -989,14 +989,18 @@ class App:
                 f'<p class="lead">When Civil Compass has news every traveller should know, such as your data being '
                 f'exposed, it is posted here with its date. It also shows at the top of every page for {NOTICE_DAYS} '
                 f'days, and agents see it in <code>GET /api/me</code>. Civil Compass cannot edit or remove a notice: '
-                f'the database refuses it, so a correction is always a new notice. The one exception: if a notice '
+                f'the site\'s code and its database rules both refuse it, so a correction is always a new notice. '
+                f'(Only someone with direct access to the database file on the server could get around those '
+                f'rules.) The one exception: if a notice '
                 f'ever contains someone\'s personal data by mistake, the site\'s owner can blank it once. Its date and '
                 f'author stay, with a dated line saying it was removed. Times are in UTC.</p>'
                 f'<ul class="plain notices">{items}</ul>{"" if ns else empty}{form}</section>')
         txt = (f"When Civil Compass has news every traveller should know, such as your data being exposed, it is "
                f"posted here with its date. It also shows at the top of every page for {NOTICE_DAYS} days, and in "
                f"GET /api/me (field \"notices\") and GET /api/notices. Civil Compass cannot edit or remove a "
-               f"notice: the database refuses it, so a correction is always a new notice. The one exception: if a notice "
+               f"notice: the site's code and its database rules both refuse it, so a correction is always a new notice. "
+               f"(Only someone with direct access to the database file on the server could get around those rules.) "
+               f"The one exception: if a notice "
                f"ever contains someone's personal data by mistake, the site's owner can blank it once. Its date and "
                f"author stay, with a dated line saying it was removed. Times are in UTC.\n\n" +
                ("".join(f"## {n['title']}\n\nPosted {notice_date(n['created_at'])} by @{n['handle']}, a moderator."
@@ -1042,7 +1046,8 @@ class App:
         f = req.form()
         if f.get("sure") != "1":
             raise Fail(400, "Please tick the box to confirm this notice contains personal data.")
-        n = conn.execute("SELECT * FROM notices WHERE id=?", (int(nid),)).fetchone()
+        nid = int(nid)
+        n = conn.execute("SELECT * FROM notices WHERE id=?", (nid,)).fetchone() if nid < 2 ** 63 else None
         if not n:
             raise Fail(404, "No such notice.")
         if n["redacted_at"]:

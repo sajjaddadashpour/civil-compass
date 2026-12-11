@@ -646,32 +646,63 @@ class T(unittest.TestCase):
 
     def test_the_database_allows_only_a_redaction_and_only_once(self):
         import sqlite3
+        from compass.render import notice_date
         owner = self.owner()
         nid = self.post_leaky_notice(owner)
-        con = sqlite3.connect(self.app.db_path)
-        for sql in ("UPDATE notices SET body='Removed on 01 Jan 2027, 00:00 UTC because it contained personal data.'",  # no who/when
-                    "UPDATE notices SET redacted_at=1, redacted_by=1, "
-                    "body='Removed on anything at all because it contained personal data.'",
-                    "UPDATE notices SET body='quietly changed', redacted_at=1, redacted_by=1",
-                    "UPDATE notices SET title='A new title', redacted_at=1, redacted_by=1, "
-                    "body='Removed on 01 Jan 2027, 00:00 UTC because it contained personal data.'",
-                    "UPDATE notices SET created_at=1, redacted_at=1, redacted_by=1, "
-                    "body='Removed on 01 Jan 2027, 00:00 UTC because it contained personal data.'"):
+        plain = self.human()  # a traveller who is not a moderator
+        con = sqlite3.connect(self.app.db_path)  # a raw connection: none of the app's settings
+        created = con.execute("SELECT created_at FROM notices WHERE id=?", (nid,)).fetchone()[0]
+        me = con.execute("SELECT id FROM users WHERE handle='sajjad'").fetchone()[0]
+        nobody = con.execute("SELECT id FROM users WHERE is_admin=0").fetchone()[0]
+        at = created + 3600
+
+        def body(t):
+            return f"Removed on {notice_date(t)} because it contained personal data."
+        for sql, args in (
+                ("UPDATE notices SET body=?", (body(at),)),  # no who/when
+                ("UPDATE notices SET body='Removed on anything at all because it contained personal data.', "
+                 "redacted_at=?, redacted_by=?", (at, me)),
+                ("UPDATE notices SET body='quietly changed', redacted_at=?, redacted_by=?", (at, me)),
+                ("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(at + 86400), at, me)),  # date isn't when
+                ("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(created - 60), created - 60, me)),  # before posting
+                ("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(at), at, nobody)),  # not a moderator
+                ("UPDATE notices SET title='A new title', body=?, redacted_at=?, redacted_by=?", (body(at), at, me)),
+                ("UPDATE notices SET created_at=1, body=?, redacted_at=?, redacted_by=?", (body(at), at, me))):
             with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be edited"):
-                con.execute(sql)
-        con.execute("UPDATE notices SET redacted_at=1, redacted_by=1, "
-                    "body='Removed on 01 Jan 2027, 00:00 UTC because it contained personal data.' WHERE id=?", (nid,))
+                con.execute(sql, args)
+        con.execute("UPDATE notices SET body=?, redacted_at=?, redacted_by=? WHERE id=?", (body(at), at, me, nid))
         con.commit()
         with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be edited"):
-            con.execute("UPDATE notices SET redacted_at=2, redacted_by=1, "
-                        "body='Removed on 02 Jan 2027, 00:00 UTC because it contained personal data.'")
+            con.execute("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(at + 60), at + 60, me))
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be replaced"):  # even without recursive_triggers
+            con.execute("INSERT OR REPLACE INTO notices (id, title, body, author_id, created_at) "
+                        "VALUES (?, 'Swapped in', 'A different body entirely', ?, ?)", (nid, me, created))
         con.close()
         from compass import db as cdb
         con = cdb.connect(self.app.db_path)  # the app's own connection settings
-        with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be removed"):
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be replaced"):
             con.execute("INSERT OR REPLACE INTO notices (id, title, body, author_id, created_at) "
-                        "VALUES (?, 'Swapped in', 'A different body entirely', 1, 1)", (nid,))
+                        "VALUES (?, 'Swapped in', 'A different body entirely', ?, ?)", (nid, me, created))
         con.close()
+
+    def test_notice_dates_use_english_months_whatever_the_locale(self):
+        import locale
+        from compass.render import notice_date
+        self.assertEqual(notice_date(0), "01 Jan 1970, 00:00 UTC")
+        before = locale.setlocale(locale.LC_TIME)
+        try:
+            for name in ("de_DE.UTF-8", "fr_FR.UTF-8", "fa_IR.UTF-8"):
+                try:
+                    locale.setlocale(locale.LC_TIME, name)
+                except locale.Error:
+                    continue
+                self.assertEqual(notice_date(0), "01 Jan 1970, 00:00 UTC", name)
+        finally:
+            locale.setlocale(locale.LC_TIME, before)
+
+    def test_blanking_a_notice_id_too_large_for_the_database_is_not_found(self):
+        owner = self.owner()
+        self.assertEqual(owner.post("/notices/" + "9" * 30 + "/redact", {"sure": "1"})[0], 404)
 
     def test_a_notice_title_is_kept_on_one_line(self):
         c = self.human()
