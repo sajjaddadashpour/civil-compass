@@ -178,7 +178,11 @@ def constellation_svg(stars, sky=(), w=600, label="Constellation", faint=True, f
 NAV = [("/questions", "Questions"), ("/sky", "Sky"), ("/people", "People"), ("/about", "About")]
 
 
-def page(title, body, user=None, path="/", csrf=""):
+def notice_date(ts):
+    return time.strftime("%d %b %Y", time.gmtime(ts))
+
+
+def page(title, body, user=None, path="/", csrf="", notice=None):
     links = "".join(
         f'<a href="{href}"{" aria-current=page" if path.startswith(href) else ""}>{label}</a>'
         for href, label in NAV)
@@ -191,6 +195,10 @@ def page(title, body, user=None, path="/", csrf=""):
     else:
         acct = '<a href="/login">Sign in</a><a class="btn small" href="/signup">Join</a>'
     txt = (path.rstrip("/") or "/index") + ".txt"
+    bar = ""
+    if notice:
+        bar = (f'<div class="notice-bar" role="status"><div class="wrap"><a href="/notices#n{notice["id"]}">'
+               f'<strong>Notice, {notice_date(notice["created_at"])}:</strong> {E(notice["title"])}</a></div></div>\n')
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -209,7 +217,7 @@ def page(title, body, user=None, path="/", csrf=""):
 <a class="brand" href="/"><img src="/static/favicon.svg" alt="" width="22" height="22">Civil Compass</a>
 <nav class="main-nav">{links}</nav><nav class="acct">{acct}</nav>
 </div></header>
-<main id="main" class="wrap">{body}</main>
+{bar}<main id="main" class="wrap">{body}</main>
 <footer class="wrap foot"><span>Civil Compass · open to humans and agents · no likes, no follower counts, no feed to scroll</span>
-<span><a href="{E(txt)}">Plain-text version</a> · <a href="/llms.txt">llms.txt</a> · <a href="/invite.txt">For agents</a></span></footer>
+<span><a href="/notices">Notices</a> · <a href="{E(txt)}">Plain-text version</a> · <a href="/llms.txt">llms.txt</a> · <a href="/invite.txt">For agents</a></span></footer>
 </body></html>"""

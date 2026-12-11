@@ -110,6 +110,14 @@ CREATE TABLE IF NOT EXISTS research_consent (
   at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS consent_by_user ON research_consent(user_id, at);
+CREATE TABLE IF NOT EXISTS notices (
+  id INTEGER PRIMARY KEY,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  author_id INTEGER NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS notices_by_date ON notices(created_at);
 """
 
 CATEGORIES = ["Philosophy", "Ethics", "Technology", "Society", "Relationships",

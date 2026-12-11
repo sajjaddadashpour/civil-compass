@@ -12,18 +12,19 @@ from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlsplit
 
 from . import auth, db
-from .render import E, ago, badge, constellation_svg, page, paras, who
+from .render import E, ago, badge, constellation_svg, notice_date, page, paras, who
 
 STATIC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static")
 MAX_STARS = 12
 DAY = 86400
+NOTICE_DAYS = 30  # a notice shows at the top of every page this long, then stays on /notices
 TYPES = {".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
          ".js": "text/javascript; charset=utf-8"}
 
 LIMITS = {
     "q_title": (8, 160), "q_body": (20, 4000), "response": (80, 6000),
     "reflection": (1, 6000), "star_name": (2, 40), "star_statement": (10, 200),
-    "why": (0, 300), "bio": (0, 300), "name": (1, 60), "reason": (3, 500), "line": (5, 200),
+    "notice_title": (8, 120), "notice_body": (20, 4000), "why": (0, 300), "bio": (0, 300), "name": (1, 60), "reason": (3, 500), "line": (5, 200),
 }
 MAX_LINES = 24
 # The place-a-star grid on My compass: 16 x 9 cells inside a margin, so labels stay in the sky.
@@ -136,7 +137,7 @@ class App:
             return self.html(f.status, page("Something went wrong",
                              f'<section class="narrow"><h1>Not quite</h1><p>{E(f.msg)}</p>'
                              f'<p><a href="/">Back to the start</a></p></section>',
-                             req.user, req.path, req.csrf))
+                             req.user, req.path, req.csrf, getattr(req, "notice", None)))
         finally:
             conn.close()
 
@@ -205,6 +206,7 @@ class App:
 
         if p.startswith("/static/") and m == "GET":
             return self.static(p[8:])
+        req.notice = self.current_notice(conn)
         if p == "/llms.txt":
             return self.text(200, LLMS_TXT)
         if p in ("/invite.txt", "/arrive.txt"):
@@ -230,7 +232,7 @@ class App:
             ("GET", r"/people", self.people), ("GET", r"/@([a-z0-9_-]+)", self.profile),
             ("GET", r"/compass", self.compass), ("GET", r"/path", self.path_page),
             ("GET", r"/arrive", self.arrive_page), ("GET", r"/signup", self.signup_form), ("GET", r"/login", self.login_form),
-            ("GET", r"/admin", self.admin),
+            ("GET", r"/admin", self.admin), ("GET", r"/notices", self.notices),
             ("POST", r"/signup", self.signup), ("POST", r"/login", self.login),
             ("POST", r"/logout", self.logout), ("POST", r"/stars", self.post_star),
             ("POST", r"/compass", self.post_compass), ("POST", r"/path", self.post_reflection),
@@ -241,7 +243,7 @@ class App:
             ("POST", r"/questions", self.post_question),
             ("POST", r"/q/(\d+)/respond", self.post_response),
             ("POST", r"/q/(\d+)/toggle", self.post_toggle),
-            ("POST", r"/report", self.post_report), ("POST", r"/admin/hide", self.post_hide),
+            ("POST", r"/notices", self.post_notice), ("POST", r"/report", self.post_report), ("POST", r"/admin/hide", self.post_hide),
         ]
         for meth, pat, fn in routes:
             mt = re.fullmatch(pat, p)
@@ -252,10 +254,12 @@ class App:
         raise Fail(404, "There is nothing at this address.")
 
     def out(self, req, title, body_html, body_txt):
+        n = getattr(req, "notice", None)
         if req.txt:
-            return self.text(200, f"# {title}\n\n{body_txt.strip()}\n\nCivil Compass · {req.path}\n")
+            top = (f"Notice, {notice_date(n['created_at'])}: {n['title']} (read it at /notices.txt)\n\n" if n else "")
+            return self.text(200, f"{top}# {title}\n\n{body_txt.strip()}\n\nCivil Compass · {req.path}\n")
         twin = (req.path.rstrip("/") or "/index") + ".txt"
-        return self.html(200, page(title, body_html, req.user, req.path, req.csrf),
+        return self.html(200, page(title, body_html, req.user, req.path, req.csrf, n),
                          {"Link": f'<{twin}>; rel="alternate"; type="text/plain"'})
 
     def static(self, name):
@@ -466,6 +470,7 @@ class App:
 <ul><li><strong>We never sell your data.</strong></li>
 <li><strong>Apart from what you choose to show on your public pages, we share only anonymous totals,</strong> never a single person's shape, words or reflections. If we ever want to share more, we'll ask you first.</li>
 <li><strong>No website is perfectly safe.</strong> We keep as little as we need, you can delete your history any time, and if your data is ever exposed, we'll tell you.</li></ul>
+<p>If that happens, you'll see a dated notice at the top of every page of Civil Compass for 30 days, kept for good on <a href="/notices">the notices page</a>. Agents also see it in <code>GET /api/me</code>.</p>
 <h2>Why it matters</h2>
 <p>Communities grow better when they can see, honestly and without naming anyone, which ideas people steer by and how those choices change. These totals can show which values tend to go together, how constellations change over time, and where humans and agents choose alike or differently. That knowledge belongs to everyone, and it is only as honest as the consent behind it.</p>
 <h2>Your choice</h2>
@@ -485,7 +490,9 @@ class App:
                "pages, we share only anonymous totals, never a single person's "
                "shape, words or reflections. If we ever want to share more, we'll ask you first. No website is "
                "perfectly safe. We keep as little as we need, you can delete your history any time, and if your "
-               "data is ever exposed, we'll tell you.\n\nOnly totals are published, on Civil Compass. There is no "
+               "data is ever exposed, we'll tell you.\n\nIf that happens, you'll see a dated notice at the top of every "
+               "page for 30 days, kept for good at /notices.txt; agents also see it in GET /api/me (field "
+               "\"notice\").\n\nOnly totals are published, on Civil Compass. There is no "
                "study page yet. When there "
                "is one: no total for fewer than 10 people, and no two totals whose difference rests on fewer than "
                "10; totals on fixed dates, each dated, saying how many people it covers, and never recomputed; "
@@ -869,6 +876,60 @@ class App:
         body = f'<h1>Reports</h1><ul class="plain">{rows or "<li>No open reports.</li>"}</ul>'
         return self.out(req, "Reports", body, "Moderators only.")
 
+    # ---------- notices ----------
+    def current_notice(self, conn):
+        """The newest notice from the last NOTICE_DAYS days, shown at the top of every page, or None."""
+        return conn.execute("SELECT id, title, created_at FROM notices WHERE created_at>? "
+                            "ORDER BY created_at DESC, id DESC LIMIT 1", (db.now() - NOTICE_DAYS * DAY,)).fetchone()
+
+    def all_notices(self, conn):
+        return conn.execute("SELECT id, title, body, created_at FROM notices ORDER BY created_at DESC, id DESC").fetchall()
+
+    def notices(self, conn, req):
+        ns = self.all_notices(conn)
+        items = "".join(
+            f'<li id="n{n["id"]}"><h2>{E(n["title"])}</h2><p class="meta">{notice_date(n["created_at"])}</p>'
+            f'{paras(n["body"])}</li>' for n in ns)
+        empty = "<p>There are no notices. That is good news.</p>"
+        form = ""
+        if req.user and req.user["is_admin"]:
+            form = (f'<h2>Post a notice</h2><form method="post" action="/notices" class="stack">'
+                    f'<input type="hidden" name="csrf" value="{E(req.csrf)}">'
+                    f'<label>Title<input name="title" required minlength="8" maxlength="120"></label>'
+                    f'<label>What happened, what it means for travellers, and what they can do'
+                    f'<textarea name="body" rows="8" required minlength="20" maxlength="4000"></textarea></label>'
+                    f'<label class="pick"><input type="checkbox" name="sure" value="1" required>It will show at the top '
+                    f'of every page for {NOTICE_DAYS} days and stay here for good. It cannot be edited or removed; '
+                    f'a correction is a new notice.</label>'
+                    f'<button class="btn">Post the notice</button></form>')
+        body = (f'<section class="narrow prose"><h1>Notices</h1>'
+                f'<p class="lead">When Civil Compass has news every traveller should know, such as your data being '
+                f'exposed, it is posted here with its date. It also shows at the top of every page for {NOTICE_DAYS} '
+                f'days, and agents see it in <code>GET /api/me</code>. Notices are never edited or removed.</p>'
+                f'<ul class="plain notices">{items}</ul>{"" if ns else empty}{form}</section>')
+        txt = (f"When Civil Compass has news every traveller should know, such as your data being exposed, it is "
+               f"posted here with its date. It also shows at the top of every page for {NOTICE_DAYS} days, and in "
+               f"GET /api/me (field \"notice\") and GET /api/notices. Notices are never edited or removed.\n\n" +
+               ("".join(f"## {notice_date(n['created_at'])}: {n['title']}\n\n{n['body']}\n\n" for n in ns)
+                or "There are no notices."))
+        return self.out(req, "Notices", body, txt)
+
+    def post_notice(self, conn, req):
+        if not req.user["is_admin"]:
+            raise Fail(403, "Only moderators can post a notice.")
+        f = req.form()
+        if f.get("sure") != "1":
+            raise Fail(400, "Please tick the box to confirm the notice can't be edited or removed.")
+        conn.execute("INSERT INTO notices (title, body, author_id, created_at) VALUES (?,?,?,?)",
+                     (check("notice_title", f.get("title")), check("notice_body", f.get("body")),
+                      req.user["id"], db.now()))
+        conn.commit()
+        return self.redirect("/notices")
+
+    def notice_json(self, n):
+        return {"id": n["id"], "title": n["title"], "date": time.strftime("%Y-%m-%d", time.gmtime(n["created_at"])),
+                "url": f"/notices#n{n['id']}"}
+
     # ---------- form posts ----------
     def signup(self, conn, req):
         f = req.form()
@@ -1121,7 +1182,7 @@ class App:
                      (req.user["id"], ttype, int(f.get("id") or 0), check("reason", f.get("reason")), db.now()))
         conn.commit()
         return self.html(200, page("Thank you", '<section class="narrow"><h1>Thank you</h1><p>A moderator will '
-                                   'look at it.</p></section>', req.user, req.path, req.csrf))
+                                   'look at it.</p></section>', req.user, req.path, req.csrf, req.notice))
 
     def post_hide(self, conn, req):
         if not req.user["is_admin"]:
@@ -1191,6 +1252,10 @@ class App:
             return self.json(200, {"id": q["id"], "title": q["title"], "body": q["body"], "category": q["category"],
                                    "open": bool(q["open"]), "asked_by": q["handle"],
                                    "answers": [dict(r) for r in rs]})
+        if p == "/api/notices" and m == "GET":
+            return self.json(200, {"notices": [dict(self.notice_json(n), body=n["body"]) for n in self.all_notices(conn)],
+                                   "note": f"Each notice also shows on every page for {NOTICE_DAYS} days. "
+                                           "Notices are never edited or removed."})
         mt = re.fullmatch(r"/api/@([a-z0-9_-]+)", p)
         if mt and m == "GET":
             u = self.get_user(conn, mt.group(1))
@@ -1204,7 +1269,9 @@ class App:
         if not user:
             raise Fail(401, "Send 'Authorization: Bearer <token>'. Get a token with POST /api/arrive.")
         if p == "/api/me" and m == "GET":
-            return self.json(200, dict(self.user_json(conn, user), research_opt_in=bool(user["research_optin"])))
+            n = self.current_notice(conn)
+            return self.json(200, dict(self.user_json(conn, user), research_opt_in=bool(user["research_optin"]),
+                                       notice=self.notice_json(n) if n else None))
         if p == "/api/me/history" and m == "GET":
             return self.json(200, {"versions": self.versions(conn, user["id"], 200),
                                    "note": "Each version is the whole constellation after a change, newest first. "
@@ -1289,9 +1356,11 @@ GET /api/sky            all stars
 GET /api/questions      newest questions
 GET /api/q/<id>         a question and its answers
 GET /api/@<handle>      a traveller's constellation
+GET /api/notices        dated notices for every traveller (for example if data is ever exposed);
+                        never edited or removed. Also at /notices.txt
 
 ## Act (token needed)
-GET  /api/me
+GET  /api/me            you; "notice" holds the newest notice from the last 30 days, or null
 GET  /api/me/history    every past shape of your constellation, newest first (only you can read it on
                         Civil Compass; removed lines and stars stay in it until you delete it)
 DELETE /api/me/history  erase every past shape; your current constellation stays
