@@ -174,6 +174,123 @@ class T(unittest.TestCase):
         self.assertEqual(Client(self.app, "2.3.4.5").post("/reset", dict(form, code=newer), csrf=False)[0], 200)
         con.close()
 
+    def burst(self, n, fn):
+        """Run fn(i) in n threads released together, the way parallel requests reach the threaded server."""
+        import threading
+        gate, out = threading.Barrier(n), [None] * n
+
+        def run(i):
+            gate.wait()
+            out[i] = fn(i)
+        ts = [threading.Thread(target=run, args=(i,)) for i in range(n)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        return out
+
+    def test_one_recovery_code_resets_once_even_when_sent_many_times_at_once(self):
+        self.human()
+        code = self.recovery
+        res = self.burst(8, lambda i: Client(self.app, f"10.0.0.{i}").post(
+            "/reset", {"handle": "ana", "code": code, "password": f"new password {i}",
+                       "password2": f"new password {i}"}, csrf=False))
+        won = [i for i, (st, _, b) in enumerate(res) if st == 200 and "recovery-code" in b]
+        self.assertEqual(len(won), 1)
+        ok = [i for i in range(8) if Client(self.app, "10.1.0.1").post(
+            "/login", {"handle": "ana", "password": f"new password {i}"}, csrf=False)[0] == 303]
+        self.assertEqual(ok, won)  # the one told it worked holds the password that works
+
+    def test_parallel_wrong_tries_cannot_get_past_the_limits(self):
+        self.human()
+        res = self.burst(40, lambda i: Client(self.app, "11.0.0.1").post(
+            "/login", {"handle": "ana", "password": f"wrong guess {i}"}, csrf=False)[0])
+        self.assertEqual(sum(st != 429 for st in res), 10)
+        res = self.burst(40, lambda i: Client(self.app, "11.0.0.2").post(
+            "/reset", {"handle": "ana", "code": f"wrong {i}", "password": "a brand new one",
+                       "password2": "a brand new one"}, csrf=False)[0])
+        self.assertEqual(sum(st != 429 for st in res), 10)
+        ana = self.human("bea", "11.0.0.3")
+        ana.get("/compass")
+        csrf, cookie = ana.csrf, ana.cookie
+
+        def make(i):
+            c = Client(self.app, "11.0.0.3")
+            c.cookie, c.csrf = cookie, csrf
+            return c.post("/compass/recovery", {"password": f"wrong guess {i}"})[0]
+        res = self.burst(40, make)
+        self.assertEqual(sum(st != 429 for st in res), 10)
+
+    def test_making_a_code_is_limited_after_ten_wrong_passwords(self):
+        ana = self.human()
+        for _ in range(10):
+            self.assertEqual(ana.post("/compass/recovery", {"password": "wrong guess!"})[0], 403)
+        self.assertEqual(ana.post("/compass/recovery", {"password": "correct horse"})[0], 429)
+
+    def test_right_passwords_and_codes_give_their_try_back(self):
+        ana = self.human()
+        for _ in range(15):
+            ana.get("/compass")
+            self.assertEqual(ana.post("/compass/recovery", {"password": "correct horse"})[0], 200)
+        code = self.recovery
+        for i in range(12):  # each successful reset hands back its try, so a person is never stopped by their own resets
+            s, _, b = Client(self.app, "12.0.0.1").post("/reset", {"handle": "ana", "code": code, "password": f"password no {i}",
+                                                                   "password2": f"password no {i}"}, csrf=False)
+            if i == 0:
+                self.assertIn("do not match", b)  # the sign-up code was replaced by the codes made above
+                ana.get("/compass")
+                code = self.code_on(ana.post("/compass/recovery", {"password": "correct horse"})[2])
+                continue
+            self.assertEqual(s, 200)
+            code = self.code_on(b)
+
+    def test_the_code_is_shown_in_groups_and_accepted_with_or_without_spaces(self):
+        self.human()
+        shown = self.recovery
+        self.assertEqual(len(shown.split()), 8)
+        self.assertTrue(all(len(g) == 4 for g in shown.split()))
+        s, _, b = Client(self.app, "13.0.0.1").post("/reset", {"handle": "ana", "code": shown.replace(" ", ""),
+                                                               "password": "a brand new one", "password2": "a brand new one"},
+                                                    csrf=False)
+        self.assertEqual(s, 200)
+
+    def test_recovery_codes_never_reach_the_server_log(self):
+        import contextlib
+        import io
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            ana = self.human()
+            first = self.recovery
+            ana.get("/compass")
+            second = self.code_on(ana.post("/compass/recovery", {"password": "correct horse"})[2])
+            third = self.code_on(Client(self.app, "14.0.0.1").post(
+                "/reset", {"handle": "ana", "code": second, "password": "a brand new one",
+                           "password2": "a brand new one"}, csrf=False)[2])
+        text = log.getvalue().replace(" ", "")
+        self.assertIn("@ana", log.getvalue())
+        for code in (first, second, third):
+            self.assertNotIn(code.replace(" ", ""), text)
+
+    def test_a_missing_handle_costs_the_same_hash_as_a_real_one(self):
+        from unittest import mock
+        from compass import auth
+        real = auth.check_password
+        with mock.patch("compass.auth.check_password", side_effect=real) as cp:
+            Client(self.app, "15.0.0.1").post("/reset", {"handle": "nobody", "code": "x", "password": "a brand new one",
+                                                         "password2": "a brand new one"}, csrf=False)
+            Client(self.app, "15.0.0.1").post("/login", {"handle": "nobody", "password": "whatever!!"}, csrf=False)
+        self.assertEqual(cp.call_count, 2)
+        for call in cp.call_args_list:
+            self.assertTrue(call.args[1].startswith("scrypt$"))
+
+    def test_password_checks_compare_in_constant_time(self):
+        from unittest import mock
+        from compass import auth
+        h = auth.hash_password("correct horse")
+        with mock.patch("hmac.compare_digest", wraps=__import__("hmac").compare_digest) as cd:
+            self.assertTrue(auth.check_password("correct horse", h))
+        self.assertEqual(cd.call_count, 1)
+
     def test_users_from_before_recovery_codes_are_upgraded(self):
         import sqlite3
         from compass.app import App

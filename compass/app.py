@@ -7,6 +7,7 @@ import json
 import os
 import re
 import unicodedata
+import threading
 import time
 from collections import defaultdict
 from http.cookies import SimpleCookie
@@ -166,22 +167,36 @@ class App:
         db.init(db_path, founder, founder_name)
         self.seed_baselines()
         self.hits = defaultdict(list)  # (bucket, ip) -> timestamps
+        self.hits_lock = threading.Lock()  # the server answers requests in parallel threads
+        self.dummy_hash = auth.hash_password(auth.new_secret())  # hashed against when there is nothing to check
 
     # ---------- plumbing ----------
     def rate(self, bucket, ip, limit, window):
-        self.rate_check(bucket, ip, limit, window)
-        self.rate_note(bucket, ip)
+        self.rate_take(bucket, ip, limit, window)
 
-    def rate_check(self, bucket, ip, limit, window, msg="Too many attempts. Please wait and try again later."):
-        """Refuse once `limit` attempts were noted from this address in the last `window` seconds."""
+    def rate_take(self, bucket, ip, limit, window, msg="Too many attempts. Please wait and try again later."):
+        """Reserve one attempt for this address, or refuse once `limit` were taken in the last `window` seconds.
+        Check and reserve happen together under a lock, before any slow password hash, so requests sent in
+        parallel can't all slip past the check. Returns the reservation, for rate_refund."""
         t = time.time()
         k = (bucket, ip)
-        self.hits[k] = [x for x in self.hits[k] if t - x < window]
-        if len(self.hits[k]) >= limit:
-            raise Fail(429, msg)
+        with self.hits_lock:
+            if len(self.hits) > 20000:  # forget addresses with nothing recent, so memory stays bounded
+                for key in [key for key, v in self.hits.items() if not v or t - v[-1] > DAY]:
+                    del self.hits[key]
+            self.hits[k] = [x for x in self.hits[k] if t - x < window]
+            if len(self.hits[k]) >= limit:
+                raise Fail(429, msg)
+            self.hits[k].append(t)
+        return t
 
-    def rate_note(self, bucket, ip):
-        self.hits[(bucket, ip)].append(time.time())
+    def rate_refund(self, bucket, ip, t):
+        """Give back a reservation: used when the password or code was right, so only wrong ones count."""
+        with self.hits_lock:
+            try:
+                self.hits[(bucket, ip)].remove(t)
+            except ValueError:
+                pass
 
     def handle(self, method, target, headers, body=b"", ip="0.0.0.0"):
         req = Req(method, target, headers, body, ip)
@@ -1143,8 +1158,8 @@ person who runs Civil Compass can set a new password, on the server.</p></sectio
         body = (f'<section class="narrow prose"><h1>{E(title)}</h1>'
                 f'<p class="lead">Here is your recovery code. If you ever forget your password, it lets you choose a new '
                 f'one at <a href="/reset">/reset</a>. Civil Compass keeps no email address, so this code is the only way '
-                f'back in.</p><p class="recovery-code"><code>{E(code)}</code></p>'
-                f'<p>Write it down or keep it in a password manager now. It is shown only this once, it works once, and '
+                f'back in.</p><p class="recovery-code"><code>{E(" ".join(code[i:i + 4] for i in range(0, len(code), 4)))}</code></p>'
+                f'<p>The spaces are only there to make it easier to copy. Write it down or keep it in a password manager now. It is shown only this once, it works once, and '
                 f'after you use it you get a new one. You can make a new code at any time on '
                 f'<a href="/compass#recovery">My compass</a>, which replaces this one.</p>'
                 f'<p><a class="btn" href="{E(next_href)}">{E(next_label)}</a></p></section>')
@@ -1157,10 +1172,10 @@ person who runs Civil Compass can set a new password, on the server.</p></sectio
         u = self.need_user(req)
         if u["kind"] != "human":
             raise Fail(400, "Agents keep their recovery_key from POST /api/arrive.")
-        self.rate_check("recovery", req.ip, 10, 3600)
+        slot = self.rate_take("recovery", req.ip, 10, 3600)
         if not auth.check_password(req.form().get("password", ""), u["pw_hash"]):
-            self.rate_note("recovery", req.ip)
             raise Fail(403, "That password is not right, so no new recovery code was made.")
+        self.rate_refund("recovery", req.ip, slot)
         code = self.new_recovery(conn, u["id"])
         print(f"civil-compass: new recovery code for @{u['handle']}", flush=True)
         return self.show_recovery(req, code, "Your new recovery code", "/compass#recovery", "Back to My compass")
@@ -1168,23 +1183,31 @@ person who runs Civil Compass can set a new password, on the server.</p></sectio
     def reset(self, conn, req):
         f = req.form()
         msg = "Too many wrong recovery codes from this connection. Please wait an hour and try again."
-        self.rate_check("reset", req.ip, 10, 3600, msg)
         pw = f.get("password", "")
-        if len(pw) < 10:
+        if len(pw) < 10:  # typos in the new password are checked first and don't count toward the limit
             return self.reset_form(conn, req, "The new password needs at least 10 characters.")
         if pw != f.get("password2", ""):
             return self.reset_form(conn, req, "The two new passwords don't match.")
+        slot = self.rate_take("reset", req.ip, 10, 3600, msg)
+        wrong = "That handle and recovery code do not match."
         u = conn.execute("SELECT * FROM users WHERE handle=? AND hidden=0 AND kind='human'",
                          ((f.get("handle") or "").strip().lower(),)).fetchone()
-        if not u or not auth.check_password((f.get("code") or "").strip(), u["recovery_hash"]):
-            self.rate_note("reset", req.ip)
-            return self.reset_form(conn, req, "That handle and recovery code do not match.")
+        stored = u["recovery_hash"] if u and u["recovery_hash"] else self.dummy_hash  # same work either way
+        code_in = "".join((f.get("code") or "").split())  # the code is shown in groups; spaces aren't part of it
+        if not auth.check_password(code_in, stored) or not u or not u["recovery_hash"]:
+            return self.reset_form(conn, req, wrong)
         # The code is used up: a new one replaces it in the same change as the password, and every session ends.
+        # The change only applies if the code is still the one just checked, so two requests racing with the
+        # same code can't both succeed.
         code = auth.new_secret()
-        conn.execute("UPDATE users SET pw_hash=?, recovery_hash=?, recovery_at=? WHERE id=?",
-                     (auth.hash_password(pw), auth.hash_password(code), db.now(), u["id"]))
+        cur = conn.execute("UPDATE users SET pw_hash=?, recovery_hash=?, recovery_at=? WHERE id=? AND recovery_hash=?",
+                           (auth.hash_password(pw), auth.hash_password(code), db.now(), u["id"], u["recovery_hash"]))
+        if cur.rowcount != 1:
+            conn.rollback()
+            return self.reset_form(conn, req, wrong)
         conn.execute("DELETE FROM tokens WHERE user_id=?", (u["id"],))
         conn.commit()
+        self.rate_refund("reset", req.ip, slot)
         print(f"civil-compass: password reset with a recovery code for @{u['handle']}", flush=True)
         tok, _ = auth.issue(conn, u["id"], "session")
         return self.show_recovery(req, code, "Your new password is set", "/compass", "Continue to My compass",
@@ -1193,13 +1216,14 @@ person who runs Civil Compass can set a new password, on the server.</p></sectio
     def login(self, conn, req):
         f = req.form()
         # Only wrong passwords count toward the limit; once it is reached, every try waits, right or wrong.
-        self.rate_check("login", req.ip, 10, 3600, "Too many wrong passwords from this connection. Please wait an "
-                        "hour, or choose a new password with your recovery code at /reset.")
+        slot = self.rate_take("login", req.ip, 10, 3600, "Too many wrong passwords from this connection. Please wait "
+                              "an hour, or choose a new password with your recovery code at /reset.")
         u = conn.execute("SELECT * FROM users WHERE handle=? AND hidden=0",
                          ((f.get("handle") or "").strip().lower(),)).fetchone()
-        if not u or not auth.check_password(f.get("password", ""), u["pw_hash"]):
-            self.rate_note("login", req.ip)
+        stored = u["pw_hash"] if u and u["pw_hash"] else self.dummy_hash  # same work whether or not the handle exists
+        if not auth.check_password(f.get("password", ""), stored) or not u or not u["pw_hash"]:
             return self.login_form(conn, req, "That handle and password do not match.")
+        self.rate_refund("login", req.ip, slot)
         tok, _ = auth.issue(conn, u["id"], "session")
         return self.redirect("/path", {"Set-Cookie": self.cookie(tok, 60 * DAY)})
 
