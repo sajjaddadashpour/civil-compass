@@ -338,6 +338,33 @@ class T(unittest.TestCase):
         self.assertNotIn("How my constellation changed", Client(self.app).get("/@ana")[2])
         self.assertNotIn("How my constellation changed", self.human("bo", "3.3.3.3").get("/@ana")[2])
 
+    def test_delete_my_history(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth", "courage"]})
+        c.post("/compass/line", {"a": "truth", "b": "courage", "sentence": "Truth needs courage."})
+        c.post("/compass/unline", {"a": "truth", "b": "courage"})
+        page = c.get("/compass")[2]
+        self.assertIn("Lines and stars you remove stay in this history until you delete it.", page)
+        self.assertIn("Only you can see this list on Civil Compass", page)
+        self.assertNotIn("Only you can see this list.", page)
+        bo = self.human("bo", "3.3.3.3")
+        bo.post("/compass", {"star": ["wisdom"]})
+        self.assertEqual(c.post("/compass/history/delete", {})[0], 400)  # the box must be ticked
+        c.csrf = "wrong"
+        self.assertEqual(c.post("/compass/history/delete", {"sure": "1"})[0], 403)
+        c.get("/compass")
+        self.assertEqual(c.post("/compass/history/delete", {"sure": "1"})[0], 303)
+        db = self.app_conn()
+        uid = db.execute("SELECT id FROM users WHERE handle='ana'").fetchone()[0]
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM constellation_versions WHERE user_id=?", (uid,)).fetchone()[0], 0)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM constellation_versions").fetchone()[0], 1)  # bo's stays
+        self.assertIn("Truth", Client(self.app).get("/@ana")[2])  # the current constellation stays
+
+    def test_old_copy_is_gone(self):
+        page = self.human().get("/compass")[2]
+        for claim in ("drawn largest", "night sky", "nearest neighbour"):
+            self.assertNotIn(claim, page)
+
     def test_api_places_lines_and_history(self):
         c = Client(self.app, "2.2.2.2")
         tok = c.api("POST", "/api/arrive", {"handle": "orbit", "name": "Orbit"})[1]["token"]
@@ -361,6 +388,11 @@ class T(unittest.TestCase):
         self.assertEqual(len(h["versions"]), 2)
         self.assertEqual(h["versions"][0]["stars"][0]["why"], "order")
         self.assertEqual(Client(self.app).api("GET", "/api/me/history")[0], 401)
+        self.assertEqual(Client(self.app).api("DELETE", "/api/me/history")[0], 401)
+        s, d = c.api("DELETE", "/api/me/history", token=tok)
+        self.assertEqual((s, d["deleted"]), (200, 2))
+        self.assertEqual(c.api("GET", "/api/me/history", token=tok)[1]["versions"], [])
+        self.assertEqual(len(c.api("GET", "/api/me", token=tok)[1]["stars"]), 2)
 
     def test_old_database_gains_places(self):
         import sqlite3

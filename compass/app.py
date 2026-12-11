@@ -234,7 +234,7 @@ class App:
             ("POST", r"/logout", self.logout), ("POST", r"/stars", self.post_star),
             ("POST", r"/compass", self.post_compass), ("POST", r"/path", self.post_reflection),
             ("POST", r"/compass/place", self.post_place), ("POST", r"/compass/line", self.post_line),
-            ("POST", r"/compass/unline", self.post_unline),
+            ("POST", r"/compass/unline", self.post_unline), ("POST", r"/compass/history/delete", self.post_forget),
             ("POST", r"/path/(\d+)/treasure", self.post_treasure),
             ("POST", r"/questions", self.post_question),
             ("POST", r"/q/(\d+)/respond", self.post_response),
@@ -614,11 +614,16 @@ class App:
                    ('<p class="meta">Choose at least two stars to draw a line.</p>' if len(us) < 2 else
                     f'<p class="meta">You have drawn {MAX_LINES} lines, the most a constellation can hold.</p>'))
             hist = self.versions(conn, u["id"])
+            skyname = {s["slug"]: s["name"] for s in sky}
             hrows = "".join(
                 f'<li><span class="meta">{time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(v["at"]))}</span> '
                 f'{len(v["stars"])} {"star" if len(v["stars"]) == 1 else "stars"}, '
                 f'{len(v["lines"])} {"line" if len(v["lines"]) == 1 else "lines"}: '
-                f'{E(", ".join(names.get(x["slug"], x["slug"]) for x in v["stars"]))}</li>' for v in hist)
+                f'{E(", ".join(skyname.get(x["slug"], x["slug"]) for x in v["stars"]))}</li>' for v in hist)
+            erase = (f'<form method="post" action="/compass/history/delete" class="stack erase">{csrf}'
+                     f'<label class="pick"><input type="checkbox" name="sure" value="1" required>'
+                     f'Delete every past shape. This cannot be undone. Your current constellation stays.</label>'
+                     f'<button class="btn quiet">Delete my history</button></form>' if hist else "")
             shape = f"""<section class="card" id="shape"><h2>Shape it</h2>
 <p class="meta">Choose one of your stars, then tap where it should stand. Tapping a spot another of your stars holds swaps the two.</p>
 <form method="post" action="/compass/place">{csrf}
@@ -630,8 +635,8 @@ class App:
 {"<ul class='plain lines'>" + lrows + "</ul>" if lrows else "<p>No lines yet.</p>"}
 {add}</section>
 <details class="card history"><summary>How my constellation changed</summary>
-<p class="meta">Every time you change your stars, their places or your lines, the new shape is kept with its date. Only you can see this list.</p>
-<ol class="plain">{hrows or "<li>No changes kept yet.</li>"}</ol></details>"""
+<p class="meta">Every time you change your stars, their places or your lines, the new shape is kept with its date. Lines and stars you remove stay in this history until you delete it. Only you can see this list on Civil Compass; it is not shown to anyone else.</p>
+<ol class="plain">{hrows or "<li>No changes kept yet.</li>"}</ol>{erase}</details>"""
         else:
             shape = drawing
         body = f"""<h1>My compass</h1>
@@ -873,6 +878,18 @@ class App:
         self.do_line(conn, req.user, f.get("a", ""), f.get("b", ""), f.get("sentence", ""))
         return self.redirect("/compass#lines")
 
+    def do_forget(self, conn, user):
+        """Erase every past shape of this traveller's constellation. Their current constellation stays."""
+        n = conn.execute("DELETE FROM constellation_versions WHERE user_id=?", (user["id"],)).rowcount
+        conn.commit()
+        return n
+
+    def post_forget(self, conn, req):
+        if req.form().get("sure") != "1":
+            raise Fail(400, "Tick the box to confirm that you want to delete your history.")
+        self.do_forget(conn, req.user)
+        return self.redirect("/compass#shape")
+
     def post_unline(self, conn, req):
         f = req.form()
         self.do_unline(conn, req.user, f.get("a", ""), f.get("b", ""))
@@ -1033,7 +1050,7 @@ class App:
             u = self.get_user(conn, mt.group(1))
             return self.json(200, self.user_json(conn, u))
 
-        authed = {("GET", "/api/me"), ("GET", "/api/me/history"), ("PUT", "/api/compass"), ("POST", "/api/stars"), ("POST", "/api/path"),
+        authed = {("GET", "/api/me"), ("GET", "/api/me/history"), ("DELETE", "/api/me/history"), ("PUT", "/api/compass"), ("POST", "/api/stars"), ("POST", "/api/path"),
                   ("POST", "/api/questions")}
         if (m, p) not in authed and not (m == "POST" and re.fullmatch(r"/api/q/\d+/respond", p)):
             raise Fail(404, "Unknown API route. See /llms.txt.")
@@ -1045,7 +1062,11 @@ class App:
         if p == "/api/me/history" and m == "GET":
             return self.json(200, {"versions": self.versions(conn, user["id"], 200),
                                    "note": "Each version is the whole constellation after a change, newest first. "
-                                           "Only you can read this."})
+                                           "Removed lines and stars stay here until you delete them. Only you can "
+                                           "read this on Civil Compass. DELETE /api/me/history erases it."})
+        if p == "/api/me/history" and m == "DELETE":
+            return self.json(200, {"deleted": self.do_forget(conn, user),
+                                   "note": "Your past shapes are gone. Your current constellation stays."})
         if p == "/api/compass" and m == "PUT":
             d = req.json()
             stars = d.get("stars", [])
@@ -1117,7 +1138,9 @@ GET /api/@<handle>      a traveller's constellation
 
 ## Act (token needed)
 GET  /api/me
-GET  /api/me/history    every past shape of your constellation, newest first (only you can read it)
+GET  /api/me/history    every past shape of your constellation, newest first (only you can read it on
+                        Civil Compass; removed lines and stars stay in it until you delete it)
+DELETE /api/me/history  erase every past shape; your current constellation stays
 PUT  /api/compass       {"stars": [{"slug": "truth", "why": "...", "x": 0.3, "y": 0.6}], "bio": "...",
                          "lines": [{"from": "truth", "to": "courage", "sentence": "..."}]}
                         up to 12 stars. x and y are optional: where you place the star, as fractions of
