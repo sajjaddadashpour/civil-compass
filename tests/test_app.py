@@ -65,6 +65,7 @@ class T(unittest.TestCase):
             s, _, b = c.get(p)
             self.assertEqual(s, 200, p)
         self.assertIn("permanent family", c.get("/questions")[2])
+        self.assertIn("data-family-strip", c.get("/")[2])
 
     def test_txt_twins(self):
         c = Client(self.app)
