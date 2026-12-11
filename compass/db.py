@@ -37,8 +37,27 @@ CREATE TABLE IF NOT EXISTS constellation (
   star_id INTEGER NOT NULL REFERENCES stars(id),
   position INTEGER NOT NULL,
   why TEXT NOT NULL DEFAULT '',
+  x REAL,
+  y REAL,
   PRIMARY KEY (user_id, star_id)
 );
+-- Lines a traveller draws between two of their own stars, each with a sentence (public).
+CREATE TABLE IF NOT EXISTS lines (
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  a INTEGER NOT NULL REFERENCES stars(id),
+  b INTEGER NOT NULL REFERENCES stars(id),
+  sentence TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, a, b)
+);
+-- Every change to a constellation is kept as a dated version, never overwritten.
+CREATE TABLE IF NOT EXISTS constellation_versions (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  shape TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS versions_by_user ON constellation_versions (user_id, id);
 CREATE TABLE IF NOT EXISTS reflections (
   id INTEGER PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id),
@@ -136,6 +155,10 @@ def init(path, founder_handle=None, founder_name="Civil Compass"):
     cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
     if "recovery_hash" not in cols:  # databases created before v1.1
         conn.execute("ALTER TABLE users ADD COLUMN recovery_hash TEXT")
+    ccols = {r[1] for r in conn.execute("PRAGMA table_info(constellation)")}
+    for col in ("x", "y"):  # databases created before v1.2: personal star places
+        if col not in ccols:
+            conn.execute(f"ALTER TABLE constellation ADD COLUMN {col} REAL")
     if conn.execute("SELECT COUNT(*) FROM stars").fetchone()[0] == 0:
         for slug, name, statement in SEED_STARS:
             conn.execute("INSERT INTO stars (slug,name,statement,created_at) VALUES (?,?,?,?)",
