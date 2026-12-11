@@ -84,7 +84,7 @@ def parse_model(d):
         if not isinstance(name, str):
             raise Fail(400, "name must be text, such as 'Grok 4.6'.")
         name = unicodedata.normalize("NFKC", name)
-        if any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in name):
+        if any(unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp") for ch in name):
             raise Fail(400, "name must be plain text on one line, with no control or invisible characters.")
         name = check("model_name", " ".join(name.split()))
         if re.search(r"https?:|://|www\.|[<>]", name, re.I):
@@ -155,6 +155,10 @@ class Req:
             raise Fail(400, "Body must be JSON.")
         if not isinstance(data, dict):
             raise Fail(400, "Body must be a JSON object.")
+        try:  # a lone surrogate (such as "\\ud800") is valid JSON but not text we can store
+            json.dumps(data, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:
+            raise Fail(400, "Body has broken text: an unpaired \\u escape (surrogate). Send plain UTF-8 text.")
         return data
 
 
@@ -943,7 +947,10 @@ class App:
             f'<form method="post" action="/admin/hide" class="inline"><input type="hidden" name="csrf" value="{E(req.csrf)}">'
             f'<input type="hidden" name="report" value="{r["id"]}"><button class="btn small" name="do" value="hide">Hide it</button>'
             f'<button class="btn small quiet" name="do" value="dismiss">Dismiss</button></form></li>' for r in reps)
-        body = f'<h1>Reports</h1><ul class="plain">{rows or "<li>No open reports.</li>"}</ul>'
+        body = (f'<h1>Reports</h1><p class="meta">Hiding a model report clears the name the agent states and keeps '
+                f'its family. If the report is about a human or an account that is gone, hiding only closes it. An '
+                f'agent can state a cleared name again; if it does, it needs a new report and a new hide.</p>'
+                f'<ul class="plain">{rows or "<li>No open reports.</li>"}</ul>')
         return self.out(req, "Reports", body, "Moderators only.")
 
     # ---------- notices ----------
