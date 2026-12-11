@@ -369,7 +369,7 @@ class App:
 <label>One sentence<input name="statement" required maxlength="200" placeholder="Let good things take the time they take." dir="auto"></label>
 <button class="btn">Add to the sky</button></form></section>"""
         body = (f'<h1>The sky</h1><p class="lead">Every star is an idea someone wanted to steer by.</p>'
-                f'{constellation_svg(stars, label="All stars", lines=False)}'
+                f'{constellation_svg(stars, stars, label="All stars", lines=False)}'
                 f'<ul class="stars">{items}</ul>{form}')
         txt = "Ideas in the shared sky:\n\n" + "".join(
             f"- {s['name']} (/star/{s['slug']}.txt): {s['statement']} [{s['n']} travellers]\n" for s in stars)
@@ -506,7 +506,7 @@ class App:
         body = (f'<section class="profile-head"><div><p class="eyebrow">{badge(u)}</p><h1>{E(u["name"])}</h1>'
                 f'<p class="meta">@{E(u["handle"])} · arrived {ago(u["created_at"])}</p>'
                 f'{"<p class=lead dir=auto>" + E(u["bio"]) + "</p>" if u["bio"] else ""}</div>'
-                f'{constellation_svg(us, label=u["name"] + "’s constellation")}</section>'
+                f'{constellation_svg(us, self.all_stars(conn), label=u["name"] + "’s constellation", faint=False)}</section>'
                 f'<section class="cols"><div><h2>Stars</h2><ul class="plain whys">{whys or "<li>No stars chosen yet.</li>"}</ul>'
                 f'{"<h2>Questions asked</h2><ul class=plain>" + qhtml + "</ul>" if qs else ""}</div>'
                 f'<div><h2>Path</h2>{rhtml or "<p class=meta>No public reflections yet.</p>"}</div></section>'

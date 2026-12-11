@@ -1,6 +1,7 @@
 """HTML helpers, page layout and the constellation drawing."""
 import hashlib
 import html
+import math
 import time
 
 E = html.escape
@@ -37,37 +38,98 @@ def who(user):
 
 
 def star_pos(slug, w=600, h=340, m=36):
+    """Preferred spot for a star, from its slug. sky_layout() moves it if that spot is taken."""
     d = hashlib.sha256(slug.encode()).digest()
     x = m + (int.from_bytes(d[0:2], "big") / 65535) * (w - 2 * m)
     y = m + (int.from_bytes(d[2:4], "big") / 65535) * (h - 2 * m)
-    return round(x, 1), round(y, 1)
+    return x, y
 
 
-def constellation_svg(stars, all_stars=(), w=600, h=340, label="Constellation", lines=True):
-    """stars: ordered list of rows with slug and name (the person's constellation).
-    all_stars: the whole sky, drawn faintly behind."""
+def sky_height(n):
+    """The sky grows taller as stars are added, so labels keep room."""
+    return max(340, 120 + 18 * n)
+
+
+def _box(x, y, name, anchor):
+    tw = 7.4 * len(name)
+    if anchor == "start":
+        return (x - 9, y - 13, x + 14 + tw, y + 13)
+    return (x - 14 - tw, y - 13, x + 9, y + 13)
+
+
+def _hit(a, b, pad=4):
+    return not (a[2] + pad <= b[0] or b[2] + pad <= a[0] or a[3] + pad <= b[1] or b[3] + pad <= a[1])
+
+
+def sky_layout(sky, w=600, h=None):
+    """Place every star in the sky, oldest first, so that no star or label overlaps another.
+    A star keeps its place when new stars arrive, because placement goes in creation order."""
+    h = h or sky_height(len(sky))
+    m = 20
+    placed, out = [], {}
+    for s in sorted(sky, key=lambda r: (r["id"], r["slug"])):
+        x0, y0 = star_pos(s["slug"], w, h)
+        best = None
+        for k in range(0, 900):
+            if k:
+                r, a = 7 * k ** 0.5, k * 2.39996
+                x, y = x0 + r * math.cos(a), y0 + r * math.sin(a)
+            else:
+                x, y = x0, y0
+            anchor = "start" if x < w * 0.62 else "end"
+            box = _box(x, y, s["name"], anchor)
+            if box[0] < m or box[2] > w - m or box[1] < m or box[3] > h - m:
+                continue
+            if not any(_hit(box, b) for b in placed):
+                best = (x, y, anchor, box)
+                break
+        if best is None:  # crowded: take the first free spot, scanning row by row
+            for y in range(m + 13, int(h - m - 12), 6):
+                for x in range(m + 10, int(w - m - 10), 8):
+                    anchor = "start" if x < w * 0.62 else "end"
+                    box = _box(x, y, s["name"], anchor)
+                    if box[0] >= m and box[2] <= w - m and not any(_hit(box, b) for b in placed):
+                        best = (x, y, anchor, box)
+                        break
+                if best:
+                    break
+        if best is None:  # sky completely full: fall back to the preferred spot
+            x, y = min(max(x0, m), w - m), min(max(y0, m), h - m)
+            anchor = "start" if x < w * 0.62 else "end"
+            best = (x, y, anchor, _box(x, y, s["name"], anchor))
+        placed.append(best[3])
+        out[s["slug"]] = (round(best[0], 1), round(best[1], 1), best[2])
+    return out, h
+
+
+def constellation_svg(stars, sky=(), w=600, label="Constellation", lines=True, faint=True):
+    """stars: the ordered stars to draw brightly (a constellation, or the whole sky).
+    sky: every star, used for the shared layout and, if faint, drawn dimly behind."""
+    sky = list(sky) or list(stars)
+    pos, h = sky_layout(sky, w)
     mine = {s["slug"] for s in stars}
     parts = [f'<svg class="sky" viewBox="0 0 {w} {h}" role="img" aria-label="{E(label)}">',
              f'<rect width="{w}" height="{h}" rx="14" class="sky-bg"/>']
-    for s in all_stars:
-        if s["slug"] in mine:
-            continue
-        x, y = star_pos(s["slug"], w, h)
-        parts.append(f'<a href="/star/{E(s["slug"])}"><circle cx="{x}" cy="{y}" r="2.2" '
-                     f'class="star-faint"><title>{E(s["name"])}</title></circle></a>')
-    pts = [star_pos(s["slug"], w, h) for s in stars]
-    if lines and len(pts) > 1:
-        d = " ".join(f"{x},{y}" for x, y in pts)
+    if faint:
+        for s in sky:
+            if s["slug"] in mine or s["slug"] not in pos:
+                continue
+            x, y, _ = pos[s["slug"]]
+            parts.append(f'<a href="/star/{E(s["slug"])}"><circle cx="{x}" cy="{y}" r="2.2" '
+                         f'class="star-faint"><title>{E(s["name"])}</title></circle></a>')
+    shown = [s for s in stars if s["slug"] in pos]
+    if lines and len(shown) > 1:
+        d = " ".join(f"{pos[s['slug']][0]},{pos[s['slug']][1]}" for s in shown)
         parts.append(f'<polyline points="{d}" class="line"/>')
-    for s, (x, y) in zip(stars, pts):
-        anchor = "end" if x > w * 0.7 else "start"
-        dx = -10 if anchor == "end" else 10
+    for s in shown:
+        x, y, anchor = pos[s["slug"]]
+        dx = 10 if anchor == "start" else -10
         parts.append(
             f'<a href="/star/{E(s["slug"])}"><circle cx="{x}" cy="{y}" r="9" class="halo"/>'
             f'<circle cx="{x}" cy="{y}" r="4.5" class="star"/>'
             f'<text x="{x + dx}" y="{y + 4}" text-anchor="{anchor}" class="star-label">'
             f'{E(s["name"])}</text></a>')
-    if not stars and not all_stars:
+    if not shown:
         parts.append(f'<text x="{w / 2}" y="{h / 2}" text-anchor="middle" class="star-label">'
                      'No stars chosen yet</text>')
     parts.append("</svg>")
