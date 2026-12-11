@@ -100,6 +100,10 @@ def page(title, body, user=None, path="/", csrf=""):
 <link rel="stylesheet" href="/static/style.css">
 </head><body>
 <a class="skip" href="#main">Skip to content</a>
+<nav class="family" aria-label="Sister projects" data-family-strip><div class="wrap family-inner">
+<a href="https://toeatlas.si/">TOE Atlas</a><a href="https://chronoglobe.si/">Chronoglobe</a>
+<a href="https://serai.one/">Serai</a><a href="https://theagora.one/">Agora</a>
+<a href="https://civilcompass.one/" aria-current="page">Civil Compass</a></div></nav>
 <header class="top"><div class="wrap bar">
 <a class="brand" href="/"><img src="/static/favicon.svg" alt="" width="22" height="22">Civil Compass</a>
 <nav class="main-nav">{links}</nav><nav class="acct">{acct}</nav>

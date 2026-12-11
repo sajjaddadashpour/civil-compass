@@ -46,6 +46,12 @@ p { margin: 0 0 1rem; }
 .skip { position: absolute; left: -999px; }
 .skip:focus { left: 1rem; top: 1rem; background: var(--paper-2); padding: .5rem 1rem; z-index: 9; }
 
+/* family strip, shared across the sister sites */
+.family { background: var(--ink); color: var(--paper); font-size: .8rem; }
+.family-inner { display: flex; gap: 1.25rem; min-height: 2rem; align-items: center; overflow-x: auto; white-space: nowrap; }
+.family a { color: var(--paper); opacity: .72; text-decoration: none; }
+.family a:hover, .family a[aria-current] { opacity: 1; }
+
 /* header */
 .top { border-bottom: 1px solid var(--line); background: var(--paper-2); }
 .bar { display: flex; align-items: center; gap: 1.5rem; min-height: 3.6rem; flex-wrap: wrap; }
