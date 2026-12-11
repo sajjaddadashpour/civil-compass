@@ -102,14 +102,58 @@ def sky_layout(sky, w=600, h=None):
     return out, h
 
 
-def constellation_svg(stars, sky=(), w=600, label="Constellation", lines=True, faint=True):
+def _tree(points):
+    """Edges of the shortest tree joining the points (Prim). Such a tree never crosses itself, which is
+    how constellation figures are drawn: each star joined to its nearest neighbours."""
+    if len(points) < 2:
+        return []
+    inside, edges = {0}, []
+    while len(inside) < len(points):
+        best = None
+        for i in inside:
+            for j in range(len(points)):
+                if j in inside:
+                    continue
+                d = (points[i][0] - points[j][0]) ** 2 + (points[i][1] - points[j][1]) ** 2
+                if best is None or d < best[0]:
+                    best = (d, i, j)
+        inside.add(best[2])
+        edges.append((best[1], best[2]))
+    return edges
+
+
+def _frame(boxes, w, h, pad=34, zoom=1.5):
+    """A viewBox around the given boxes, keeping the sky's proportions and zooming in at most `zoom`
+    times, so a small constellation fills its panel without its labels growing too large."""
+    x0 = min(b[0] for b in boxes) - pad
+    y0 = min(b[1] for b in boxes) - pad
+    x1 = max(b[2] for b in boxes) + pad
+    y1 = max(b[3] for b in boxes) + pad
+    fw = max(x1 - x0, (y1 - y0) * w / h, w / zoom)
+    fw = min(fw, w)
+    fh = fw * h / w
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    fx = min(max(cx - fw / 2, 0), w - fw)
+    fy = min(max(cy - fh / 2, 0), h - fh)
+    return round(fx, 1), round(fy, 1), round(fw, 1), round(fh, 1)
+
+
+def constellation_svg(stars, sky=(), w=600, label="Constellation", lines=True, faint=True,
+                      ranked=True, frame=False, wide=False):
     """stars: the ordered stars to draw brightly (a constellation, or the whole sky).
-    sky: every star, used for the shared layout and, if faint, drawn dimly behind."""
+    sky: every star, used for the shared layout and, if faint, drawn dimly behind.
+    ranked: the first star in the order is drawn largest (a traveller's lead star).
+    frame: zoom in on the bright stars (for a constellation shown without the faint sky).
+    wide: the full sky page, drawn at a capped width so labels keep a steady reading size."""
     sky = list(sky) or list(stars)
     pos, h = sky_layout(sky, w)
     mine = {s["slug"] for s in stars}
-    parts = [f'<svg class="sky" viewBox="0 0 {w} {h}" role="img" aria-label="{E(label)}">',
-             f'<rect width="{w}" height="{h}" rx="14" class="sky-bg"/>']
+    shown = [s for s in stars if s["slug"] in pos]
+    vx, vy, vw, vh = 0, 0, w, h
+    if frame and shown:
+        vx, vy, vw, vh = _frame([_box(*pos[s["slug"]][:2], s["name"], pos[s["slug"]][2]) for s in shown], w, h)
+    parts = [f'<svg class="sky{" sky-wide" if wide else ""}" viewBox="{vx} {vy} {vw} {vh}" role="img" aria-label="{E(label)}">',
+             f'<rect x="{vx}" y="{vy}" width="{vw}" height="{vh}" rx="14" class="sky-bg"/>']
     if faint:
         for s in sky:
             if s["slug"] in mine or s["slug"] not in pos:
@@ -117,16 +161,17 @@ def constellation_svg(stars, sky=(), w=600, label="Constellation", lines=True, f
             x, y, _ = pos[s["slug"]]
             parts.append(f'<a href="/star/{E(s["slug"])}"><circle cx="{x}" cy="{y}" r="2.2" '
                          f'class="star-faint"><title>{E(s["name"])}</title></circle></a>')
-    shown = [s for s in stars if s["slug"] in pos]
     if lines and len(shown) > 1:
-        d = " ".join(f"{pos[s['slug']][0]},{pos[s['slug']][1]}" for s in shown)
-        parts.append(f'<polyline points="{d}" class="line"/>')
-    for s in shown:
+        pts = [pos[s["slug"]][:2] for s in shown]
+        d = " ".join(f"M{pts[i][0]},{pts[i][1]} L{pts[j][0]},{pts[j][1]}" for i, j in _tree(pts))
+        parts.append(f'<path d="{d}" class="line"/>')
+    for i, s in enumerate(shown):
         x, y, anchor = pos[s["slug"]]
+        r = 4.5 + (max(0.0, 2.0 - 0.5 * i) if ranked else 0.0)
         dx = 10 if anchor == "start" else -10
         parts.append(
-            f'<a href="/star/{E(s["slug"])}"><circle cx="{x}" cy="{y}" r="9" class="halo"/>'
-            f'<circle cx="{x}" cy="{y}" r="4.5" class="star"/>'
+            f'<a href="/star/{E(s["slug"])}"><circle cx="{x}" cy="{y}" r="{r * 2:g}" class="halo"/>'
+            f'<circle cx="{x}" cy="{y}" r="{r:g}" class="star"/>'
             f'<text x="{x + dx}" y="{y + 4}" text-anchor="{anchor}" class="star-label">'
             f'{E(s["name"])}</text></a>')
     if not shown:

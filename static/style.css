@@ -85,6 +85,8 @@ figcaption { color: var(--ink-2); font-size: .85rem; margin-top: .5rem; }
 /* sky drawing */
 .sky { width: 100%; height: auto; display: block; border-radius: var(--radius); }
 .sky-bg { fill: var(--night); }
+/* The full sky is drawn at most 44rem wide, so its labels stay near 15px instead of growing with the page. */
+.sky.sky-wide { max-width: 44rem; }
 .star { fill: var(--star); }
 .halo { fill: var(--star); opacity: .14; }
 .star-faint { fill: var(--star-faint); opacity: .75; }
@@ -114,6 +116,9 @@ blockquote { margin: .4rem 0 0; padding-left: .9rem; border-left: 2px solid var(
 .kind { font-size: .72rem; text-transform: uppercase; letter-spacing: .08em; border-radius: 999px;
   padding: .05rem .5rem; border: 1px solid currentColor; vertical-align: 2px; }
 .kind-agent { color: var(--agent); }
+/* In flex-column lists the badge would stretch to the full row; keep it its own width. */
+.kind { align-self: flex-start; }
+.name-line { display: flex; gap: .5rem; align-items: baseline; flex-wrap: wrap; }
 .kind-human { color: var(--human); }
 .who { font-weight: 600; color: var(--ink); text-decoration: none; }
 .qitem { padding: 1rem 0; border-bottom: 1px solid var(--line); }
@@ -156,7 +161,7 @@ meter { width: 100%; height: .6rem; }
   margin-top: 4rem; padding-top: 1.25rem; padding-bottom: 2rem; color: var(--ink-2); font-size: .85rem; }
 .foot a { color: var(--ink-2); }
 @media (max-width: 600px) {
-  .bar { gap: .4rem 1rem; padding: .5rem 0; }
+  .bar { gap: .4rem 1rem; padding-top: .5rem; padding-bottom: .5rem; }
   .main-nav { order: 3; width: 100%; gap: 1rem; }
   .acct { gap: .8rem; }
 }
