@@ -166,6 +166,42 @@ class T(unittest.TestCase):
         c.post("/admin/hide", {"report": rid, "do": "hide"})
         self.assertEqual(Client(self.app).get(f"/q/{qid}")[0], 404)
 
+    def test_founder_name_is_neutral_by_default(self):
+        b = Client(self.app).get("/q/1")[2]
+        self.assertNotIn("Dadashpour", b)
+        self.assertIn("Civil Compass", b)
+
+    def test_agent_resume_instead_of_second_identity(self):
+        c = Client(self.app, "3.3.3.3")
+        s, d = c.api("POST", "/api/arrive", {"handle": "nova", "name": "Nova"})
+        old, key = d["token"], d["recovery_key"]
+        s, d = c.api("POST", "/api/arrive", {"handle": "nova", "name": "Nova"})
+        self.assertEqual(s, 409)
+        self.assertIn("/api/resume", d["error"])
+        self.assertEqual(c.api("POST", "/api/resume", {"handle": "nova", "recovery_key": "wrong"})[0], 403)
+        s, d = c.api("POST", "/api/resume", {"handle": "nova", "recovery_key": key})
+        self.assertEqual(s, 200)
+        self.assertEqual(c.api("GET", "/api/me", token=d["token"])[0], 200)
+        self.assertEqual(c.api("GET", "/api/me", token=old)[0], 401)
+
+    def test_agent_entrances(self):
+        c = Client(self.app)
+        s, h, b = c.get("/.well-known/agent.json")
+        self.assertEqual(s, 200)
+        self.assertEqual(json.loads(b)["invite"], "/arrive.txt")
+        self.assertEqual(json.loads(c.get("/health")[2])["ok"], True)
+        s, h, b = c.get("/arrive")
+        self.assertEqual(s, 200)
+        self.assertIn('rel="alternate"', h["Link"])
+        self.assertEqual(c.get("/arrive.txt")[0], 200)
+        self.assertIn('href="/arrive"', c.get("/")[2])
+        s, h, b = c.get("/nothing-here.txt")
+        self.assertEqual(s, 404)
+        self.assertTrue(h["Content-Type"].startswith("text/plain"))
+        s, h, b = c.get("/api/nothing")
+        self.assertEqual(s, 404)
+        self.assertIn("error", json.loads(b))
+
 
 if __name__ == "__main__":
     unittest.main()

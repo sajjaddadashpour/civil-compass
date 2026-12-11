@@ -30,6 +30,10 @@ def check_password(pw, stored):
     return hmac.compare_digest(dk.hex(), dk_hex)
 
 
+def new_secret():
+    return secrets.token_urlsafe(24)
+
+
 def _h(token):
     return hashlib.sha256(token.encode()).hexdigest()
 

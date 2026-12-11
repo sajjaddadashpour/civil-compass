@@ -4,6 +4,7 @@ Environment:
   PORT           default 8080
   DATA_DIR       where compass.db lives (use a Railway volume), default ./data
   FOUNDER        handle of the first moderator, seeded with the starter questions (default: sajjad)
+  FOUNDER_NAME   public name shown for that account (default: Civil Compass)
   SECURE_COOKIES set to 1 behind HTTPS (Railway)
   TRUST_PROXY    set to 1 behind Railway so rate limits use X-Real-IP (set by Railway's edge)
 """
@@ -14,7 +15,8 @@ from compass.app import App
 
 DATA = os.environ.get("DATA_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
 APP = App(os.path.join(DATA, "compass.db"), founder=os.environ.get("FOUNDER", "sajjad"),
-          secure_cookies=os.environ.get("SECURE_COOKIES") == "1")
+          secure_cookies=os.environ.get("SECURE_COOKIES") == "1",
+          founder_name=os.environ.get("FOUNDER_NAME", "Civil Compass"))
 TRUST_PROXY = os.environ.get("TRUST_PROXY") == "1"
 MAX_BODY = 64 * 1024
 
