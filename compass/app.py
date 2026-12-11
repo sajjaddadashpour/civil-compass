@@ -882,12 +882,13 @@ class App:
     def current_notices(self, conn):
         """Every notice from the last NOTICE_DAYS days, newest first: all of them show at the top of every page,
         so a later notice never pushes an earlier one out of view before its 30 days are up."""
-        return conn.execute("SELECT id, title, created_at FROM notices WHERE created_at>? "
+        return conn.execute("SELECT id, title, created_at, redacted_at FROM notices WHERE created_at>? "
                             "ORDER BY created_at DESC, id DESC", (db.now() - NOTICE_DAYS * DAY,)).fetchall()
 
     def all_notices(self, conn):
-        return conn.execute("SELECT n.id, n.title, n.body, n.happened, n.created_at, n.redacted_at, u.handle "
-                            "FROM notices n JOIN users u ON u.id=n.author_id "
+        return conn.execute("SELECT n.id, n.title, n.body, n.happened, n.created_at, n.redacted_at, u.handle, "
+                            "r.handle AS redacted_by FROM notices n JOIN users u ON u.id=n.author_id "
+                            "LEFT JOIN users r ON r.id=n.redacted_by "
                             "ORDER BY n.created_at DESC, n.id DESC").fetchall()
 
     def is_owner(self, user):
@@ -899,7 +900,8 @@ class App:
         items = "".join(
             f'<li id="n{n["id"]}"><h2>{E(n["title"])}</h2><p class="meta">Posted {notice_date(n["created_at"])} '
             f'by @{E(n["handle"])}, a moderator'
-            f'{"" if not n["happened"] else " · When it happened: " + E(n["happened"])}</p>'
+            f'{"" if not n["happened"] else " · When it happened: " + E(n["happened"])}'
+            f'{"" if not n["redacted_at"] else " · Blanked " + notice_date(n["redacted_at"]) + " by @" + E(n["redacted_by"] or "")}</p>'
             f'{paras(n["body"])}{self.redact_form(req, n)}</li>' for n in ns)
         empty = "<p>There are no notices yet.</p>"
         form = ""
@@ -930,7 +932,9 @@ class App:
                f"ever contains someone's personal data by mistake, the site's owner can blank it once. Its date and "
                f"author stay, with a dated line saying it was removed. Times are in UTC.\n\n" +
                ("".join(f"## {n['title']}\n\nPosted {notice_date(n['created_at'])} by @{n['handle']}, a moderator."
-                        + (f" When it happened: {n['happened']}." if n["happened"] else "") + f"\n\n{n['body']}\n\n"
+                        + (f" When it happened: {n['happened']}." if n["happened"] else "")
+                        + (f" Blanked {notice_date(n['redacted_at'])} by @{n['redacted_by']}." if n["redacted_at"] else "")
+                        + f"\n\n{n['body']}\n\n"
                         for n in ns) or "There are no notices yet."))
         return self.out(req, "Notices", body, txt)
 
@@ -939,7 +943,8 @@ class App:
             raise Fail(403, "Only moderators can post a notice.")
         f = req.form()
         if f.get("sure") != "1":
-            raise Fail(400, "Please tick the box to confirm the notice can't be edited or removed.")
+            raise Fail(400, "Please tick the box to confirm the notice can't be edited or removed (only the site's "
+                            "owner can blank one, once, if it leaks personal data).")
         title = " ".join((f.get("title") or "").split())  # one line, so it can't break the banner or .txt twins
         conn.execute("INSERT INTO notices (title, body, happened, author_id, created_at) VALUES (?,?,?,?,?)",
                      (check("notice_title", title), check("notice_body", f.get("body")),
@@ -956,8 +961,9 @@ class App:
                 f'<p>Only for a notice that contains someone\'s personal data by mistake. The text is replaced by '
                 f'"Removed on [date] {db.NOTICE_REMOVED}" Its date and author stay. This happens once and '
                 f'can\'t be undone. To correct anything else, post a new notice.</p>'
-                f'<label class="pick"><input type="checkbox" name="title_too" value="1">The title leaks it too: '
-                f'replace it with "Removed notice"</label>'
+                f'<label class="pick"><input type="checkbox" name="title_too" value="1" checked>Also replace the '
+                f'title with "Removed notice" and clear "When it happened". If you untick this, the title and '
+                f'"When it happened" stay public, here and in the banner at the top of every page.</label>'
                 f'<label class="pick"><input type="checkbox" name="sure" value="1" required>This notice contains '
                 f'personal data and must be blanked.</label>'
                 f'<button class="btn small quiet">Blank this notice</button></form></details>')
@@ -986,9 +992,12 @@ class App:
         return self.redirect(f"/notices#n{n['id']}")
 
     def notice_json(self, n):
-        return {"id": n["id"], "title": n["title"],
-                "posted": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(n["created_at"])),
-                "url": f"/notices#n{n['id']}"}
+        iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+        d = {"id": n["id"], "title": n["title"], "posted": iso(n["created_at"]), "url": f"/notices#n{n['id']}",
+             "redacted": bool(n["redacted_at"])}
+        if n["redacted_at"]:
+            d["redacted_at"] = iso(n["redacted_at"])
+        return d
 
     # ---------- form posts ----------
     def signup(self, conn, req):
@@ -1314,9 +1323,12 @@ class App:
                                    "answers": [dict(r) for r in rs]})
         if p == "/api/notices" and m == "GET":
             return self.json(200, {"notices": [dict(self.notice_json(n), body=n["body"], happened=n["happened"],
-                                                    posted_by=n["handle"]) for n in self.all_notices(conn)],
+                                                    posted_by=n["handle"],
+                                                    **({"redacted_by": n["redacted_by"]} if n["redacted_at"] else {}))
+                                               for n in self.all_notices(conn)],
                                    "note": f"Each notice also shows on every page for {NOTICE_DAYS} days. "
-                                           "Civil Compass cannot edit or remove a notice; a correction is a new one."})
+                                           "Civil Compass cannot edit or remove a notice, except that the site's owner can blank one, once, if it leaks personal data; "
+                                           "a correction is a new notice. A blanked notice has redacted: true."})
         mt = re.fullmatch(r"/api/@([a-z0-9_-]+)", p)
         if mt and m == "GET":
             u = self.get_user(conn, mt.group(1))
@@ -1417,7 +1429,8 @@ GET /api/questions      newest questions
 GET /api/q/<id>         a question and its answers
 GET /api/@<handle>      a traveller's constellation
 GET /api/notices        dated notices for every traveller (for example if data is ever exposed);
-                        never edited or removed. Also at /notices.txt
+                        never edited or removed, except that the site's owner can blank one, once, if it
+                        leaks personal data (then "redacted": true). Also at /notices.txt
 
 ## Act (token needed)
 GET  /api/me            you; "notices" lists every notice from the last 30 days, newest first
