@@ -116,14 +116,22 @@ CREATE TABLE IF NOT EXISTS notices (
   body TEXT NOT NULL,
   happened TEXT NOT NULL DEFAULT '',
   author_id INTEGER NOT NULL REFERENCES users(id),
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  redacted_at INTEGER,
+  redacted_by INTEGER REFERENCES users(id)
 );
 CREATE INDEX IF NOT EXISTS notices_by_date ON notices(created_at);
-CREATE TRIGGER IF NOT EXISTS notices_no_edit BEFORE UPDATE ON notices
-BEGIN SELECT RAISE(ABORT, 'notices cannot be edited; post a correction as a new notice'); END;
 CREATE TRIGGER IF NOT EXISTS notices_no_delete BEFORE DELETE ON notices
 BEGIN SELECT RAISE(ABORT, 'notices cannot be removed'); END;
 """
+
+NOTICE_REMOVED = "because it contained personal data."
+NOTICE_EDIT_TRIGGER = """CREATE TRIGGER IF NOT EXISTS notices_only_redaction BEFORE UPDATE ON notices
+WHEN NOT (OLD.redacted_at IS NULL AND NEW.redacted_at IS NOT NULL AND NEW.redacted_by IS NOT NULL
+          AND NEW.id = OLD.id AND NEW.created_at = OLD.created_at AND NEW.author_id = OLD.author_id
+          AND NEW.body LIKE 'Removed on % because it contained personal data.'
+          AND NEW.title IN (OLD.title, 'Removed notice') AND NEW.happened IN (OLD.happened, ''))
+BEGIN SELECT RAISE(ABORT, 'notices cannot be edited; post a correction as a new notice'); END"""
 
 CATEGORIES = ["Philosophy", "Ethics", "Technology", "Society", "Relationships",
               "Meaning", "Governance", "Personal", "Other"]
@@ -182,6 +190,14 @@ def init(path, founder_handle=None, founder_name="Civil Compass"):
     if "research_optin" not in cols:  # databases created before v1.3: everyone starts opted out
         conn.execute("ALTER TABLE users ADD COLUMN research_optin INTEGER NOT NULL DEFAULT 0")
         conn.execute("ALTER TABLE users ADD COLUMN research_changed_at INTEGER")
+    ncols = {r[1] for r in conn.execute("PRAGMA table_info(notices)")}
+    if "redacted_at" not in ncols:  # databases created before v1.4: the owner may blank a notice that leaks data
+        conn.execute("ALTER TABLE notices ADD COLUMN redacted_at INTEGER")
+        conn.execute("ALTER TABLE notices ADD COLUMN redacted_by INTEGER REFERENCES users(id)")
+    # A notice can't be edited, with one exception: blanking it once because it leaked personal data. The row keeps
+    # its id, date and author, and records who blanked it and when.
+    conn.execute("DROP TRIGGER IF EXISTS notices_no_edit")
+    conn.execute(NOTICE_EDIT_TRIGGER)
     ccols = {r[1] for r in conn.execute("PRAGMA table_info(constellation)")}
     for col in ("x", "y"):  # databases created before v1.2: personal star places
         if col not in ccols:

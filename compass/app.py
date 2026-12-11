@@ -110,6 +110,7 @@ class Req:
 class App:
     def __init__(self, db_path, founder=None, secure_cookies=False, founder_name="Civil Compass"):
         self.db_path = db_path
+        self.founder = founder
         self.secure = secure_cookies
         db.init(db_path, founder, founder_name)
         self.seed_baselines()
@@ -243,7 +244,7 @@ class App:
             ("POST", r"/questions", self.post_question),
             ("POST", r"/q/(\d+)/respond", self.post_response),
             ("POST", r"/q/(\d+)/toggle", self.post_toggle),
-            ("POST", r"/notices", self.post_notice), ("POST", r"/report", self.post_report), ("POST", r"/admin/hide", self.post_hide),
+            ("POST", r"/notices", self.post_notice), ("POST", r"/notices/(\d+)/redact", self.post_redact), ("POST", r"/report", self.post_report), ("POST", r"/admin/hide", self.post_hide),
         ]
         for meth, pat, fn in routes:
             mt = re.fullmatch(pat, p)
@@ -885,8 +886,13 @@ class App:
                             "ORDER BY created_at DESC, id DESC", (db.now() - NOTICE_DAYS * DAY,)).fetchall()
 
     def all_notices(self, conn):
-        return conn.execute("SELECT n.id, n.title, n.body, n.happened, n.created_at, u.handle FROM notices n "
-                            "JOIN users u ON u.id=n.author_id ORDER BY n.created_at DESC, n.id DESC").fetchall()
+        return conn.execute("SELECT n.id, n.title, n.body, n.happened, n.created_at, n.redacted_at, u.handle "
+                            "FROM notices n JOIN users u ON u.id=n.author_id "
+                            "ORDER BY n.created_at DESC, n.id DESC").fetchall()
+
+    def is_owner(self, user):
+        """Only the site's owner (the FOUNDER account) may blank a notice, and only while still a moderator."""
+        return bool(user and self.founder and user["handle"] == self.founder and user["is_admin"])
 
     def notices(self, conn, req):
         ns = self.all_notices(conn)
@@ -894,7 +900,7 @@ class App:
             f'<li id="n{n["id"]}"><h2>{E(n["title"])}</h2><p class="meta">Posted {notice_date(n["created_at"])} '
             f'by @{E(n["handle"])}, a moderator'
             f'{"" if not n["happened"] else " · When it happened: " + E(n["happened"])}</p>'
-            f'{paras(n["body"])}</li>' for n in ns)
+            f'{paras(n["body"])}{self.redact_form(req, n)}</li>' for n in ns)
         empty = "<p>There are no notices yet.</p>"
         form = ""
         if req.user and req.user["is_admin"]:
@@ -906,19 +912,23 @@ class App:
                     f'<label>What happened, what it means for travellers, and what they can do'
                     f'<textarea name="body" rows="8" required minlength="20" maxlength="4000"></textarea></label>'
                     f'<label class="pick"><input type="checkbox" name="sure" value="1" required>It will show at the top '
-                    f'of every page for {NOTICE_DAYS} days and stay here for good. Civil Compass cannot edit or remove '
-                    f'it; a correction is a new notice.</label>'
+                    f'of every page for {NOTICE_DAYS} days and stay here for good. It cannot be edited or removed; a '
+                    f'correction is a new notice. Only the site\'s owner can blank it, if it leaks personal data.</label>'
                     f'<button class="btn">Post the notice</button></form>')
         body = (f'<section class="narrow prose"><h1>Notices</h1>'
                 f'<p class="lead">When Civil Compass has news every traveller should know, such as your data being '
                 f'exposed, it is posted here with its date. It also shows at the top of every page for {NOTICE_DAYS} '
                 f'days, and agents see it in <code>GET /api/me</code>. Civil Compass cannot edit or remove a notice: '
-                f'the database refuses it, so a correction is always a new notice. Times are in UTC.</p>'
+                f'the database refuses it, so a correction is always a new notice. The one exception: if a notice '
+                f'ever contains someone\'s personal data by mistake, the site\'s owner can blank it once. Its date and '
+                f'author stay, with a dated line saying it was removed. Times are in UTC.</p>'
                 f'<ul class="plain notices">{items}</ul>{"" if ns else empty}{form}</section>')
         txt = (f"When Civil Compass has news every traveller should know, such as your data being exposed, it is "
                f"posted here with its date. It also shows at the top of every page for {NOTICE_DAYS} days, and in "
                f"GET /api/me (field \"notices\") and GET /api/notices. Civil Compass cannot edit or remove a "
-               f"notice: the database refuses it, so a correction is always a new notice. Times are in UTC.\n\n" +
+               f"notice: the database refuses it, so a correction is always a new notice. The one exception: if a notice "
+               f"ever contains someone's personal data by mistake, the site's owner can blank it once. Its date and "
+               f"author stay, with a dated line saying it was removed. Times are in UTC.\n\n" +
                ("".join(f"## {n['title']}\n\nPosted {notice_date(n['created_at'])} by @{n['handle']}, a moderator."
                         + (f" When it happened: {n['happened']}." if n["happened"] else "") + f"\n\n{n['body']}\n\n"
                         for n in ns) or "There are no notices yet."))
@@ -930,11 +940,50 @@ class App:
         f = req.form()
         if f.get("sure") != "1":
             raise Fail(400, "Please tick the box to confirm the notice can't be edited or removed.")
+        title = " ".join((f.get("title") or "").split())  # one line, so it can't break the banner or .txt twins
         conn.execute("INSERT INTO notices (title, body, happened, author_id, created_at) VALUES (?,?,?,?,?)",
-                     (check("notice_title", f.get("title")), check("notice_body", f.get("body")),
+                     (check("notice_title", title), check("notice_body", f.get("body")),
                       check("notice_happened", f.get("happened")), req.user["id"], db.now()))
         conn.commit()
         return self.redirect("/notices")
+
+    def redact_form(self, req, n):
+        if n["redacted_at"] or not self.is_owner(req.user):
+            return ""
+        return (f'<details class="redact"><summary>Blank this notice (owner only)</summary>'
+                f'<form method="post" action="/notices/{n["id"]}/redact" class="stack">'
+                f'<input type="hidden" name="csrf" value="{E(req.csrf)}">'
+                f'<p>Only for a notice that contains someone\'s personal data by mistake. The text is replaced by '
+                f'"Removed on [date] {db.NOTICE_REMOVED}" Its date and author stay. This happens once and '
+                f'can\'t be undone. To correct anything else, post a new notice.</p>'
+                f'<label class="pick"><input type="checkbox" name="title_too" value="1">The title leaks it too: '
+                f'replace it with "Removed notice"</label>'
+                f'<label class="pick"><input type="checkbox" name="sure" value="1" required>This notice contains '
+                f'personal data and must be blanked.</label>'
+                f'<button class="btn small quiet">Blank this notice</button></form></details>')
+
+    def post_redact(self, conn, req, nid):
+        if not self.is_owner(req.user):
+            raise Fail(403, "Only the site's owner can blank a notice.")
+        f = req.form()
+        if f.get("sure") != "1":
+            raise Fail(400, "Please tick the box to confirm this notice contains personal data.")
+        n = conn.execute("SELECT * FROM notices WHERE id=?", (int(nid),)).fetchone()
+        if not n:
+            raise Fail(404, "No such notice.")
+        if n["redacted_at"]:
+            raise Fail(409, "That notice has already been blanked.")
+        at = db.now()
+        title_too = f.get("title_too") == "1"
+        conn.execute("UPDATE notices SET body=?, title=?, happened=?, redacted_at=?, redacted_by=? WHERE id=?",
+                     (f"Removed on {notice_date(at)} {db.NOTICE_REMOVED}",
+                      "Removed notice" if title_too else n["title"], "" if title_too else n["happened"],
+                      at, req.user["id"], n["id"]))
+        conn.commit()
+        self.clear_wal(conn)  # the leaked words leave the -wal file too, not only the database file
+        print(f"civil-compass: notice {n['id']} blanked by @{req.user['handle']} at {at}"
+              f"{' (title too)' if title_too else ''}", flush=True)
+        return self.redirect(f"/notices#n{n['id']}")
 
     def notice_json(self, n):
         return {"id": n["id"], "title": n["title"],

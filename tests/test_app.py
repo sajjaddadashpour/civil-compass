@@ -530,7 +530,7 @@ class T(unittest.TestCase):
         c.post("/notices", {"title": "An old notice title", "body": "This happened a long time ago, sorry.",
                             "sure": "1"})
         con = sqlite3.connect(self.app.db_path)
-        con.execute("DROP TRIGGER notices_no_edit")  # only to age the notice for this test
+        con.execute("DROP TRIGGER notices_only_redaction")  # only to age the notice for this test
         con.execute("UPDATE notices SET created_at=created_at-31*86400")
         con.commit()
         con.close()
@@ -546,7 +546,7 @@ class T(unittest.TestCase):
         c.post("/notices", {"title": "Your data was exposed", "body": "What happened and what to do about it.",
                             "sure": "1"})
         con = sqlite3.connect(self.app.db_path)
-        con.execute("DROP TRIGGER notices_no_edit")  # only to age the first notice by a week for this test
+        con.execute("DROP TRIGGER notices_only_redaction")  # only to age the first notice by a week for this test
         con.execute("UPDATE notices SET created_at=created_at-7*86400")
         con.commit()
         con.close()
@@ -575,6 +575,111 @@ class T(unittest.TestCase):
             con.execute("DELETE FROM notices")
         con.close()
         self.assertIn("This must stay exactly as it was posted.", Client(self.app).get("/notices")[2])
+
+    def owner(self):
+        """Sign in as the FOUNDER account (seeded without a password; manage.py sets one on the live site)."""
+        import sqlite3
+        from compass import auth
+        con = sqlite3.connect(self.app.db_path)
+        con.execute("UPDATE users SET pw_hash=? WHERE handle='sajjad'", (auth.hash_password("correct horse"),))
+        con.commit()
+        con.close()
+        c = Client(self.app, "2.2.2.2")
+        self.assertEqual(c.post("/login", {"handle": "sajjad", "password": "correct horse"}, csrf=False)[0], 303)
+        c.get("/notices")
+        return c
+
+    def post_leaky_notice(self, c):
+        c.post("/notices", {"title": "A notice that leaks a name", "happened": "Leaky Lane, 10 Dec",
+                            "body": "Quartzlantern's home address is in this notice by mistake.", "sure": "1"})
+        import sqlite3
+        return sqlite3.connect(self.app.db_path).execute("SELECT id FROM notices").fetchone()[0]
+
+    def test_only_the_owner_can_blank_a_notice_once_and_its_date_and_author_stay(self):
+        import sqlite3
+        ana = self.human()
+        self.make_admin(ana)
+        nid = self.post_leaky_notice(ana)
+        self.assertNotIn("Blank this notice", ana.get("/notices")[2])  # a moderator, but not the owner
+        self.assertEqual(ana.post(f"/notices/{nid}/redact", {"sure": "1"})[0], 403)
+        owner = self.owner()
+        self.assertIn("Blank this notice", owner.get("/notices")[2])
+        self.assertEqual(owner.post(f"/notices/{nid}/redact", {})[0], 400)  # the box is required
+        self.assertEqual(owner.post(f"/notices/{nid}/redact", {"sure": "1", "title_too": "1"})[0], 303)
+        page = Client(self.app).get("/notices")[2]
+        self.assertNotIn("Quartzlantern", page)
+        self.assertNotIn("leaks a name", page)
+        self.assertNotIn("Leaky Lane", page)
+        self.assertIn("Removed notice", page)
+        self.assertRegex(page, r"Removed on \d\d \w{3} \d{4}, \d\d:\d\d UTC because it contained personal data\.")
+        self.assertIn("by @ana, a moderator", page)  # the author and posting date stay
+        row = sqlite3.connect(self.app.db_path).execute(
+            "SELECT redacted_at, redacted_by FROM notices WHERE id=?", (nid,)).fetchone()
+        self.assertTrue(row[0] and row[1])
+        self.assertEqual(owner.post(f"/notices/{nid}/redact", {"sure": "1"})[0], 409)  # only once
+        self.assertNotIn("Blank this notice", owner.get("/notices")[2])
+
+    def test_blanking_keeps_the_title_unless_asked_and_clears_the_disk(self):
+        import sqlite3
+        keep = sqlite3.connect(self.app.db_path)
+        keep.execute("SELECT count(*) FROM users").fetchone()  # keeps the -wal file open, as a running server does
+        try:
+            owner = self.owner()
+            nid = self.post_leaky_notice(owner)
+            owner.post(f"/notices/{nid}/redact", {"sure": "1"})
+            self.assertIn("A notice that leaks a name", Client(self.app).get("/notices")[2])
+            for suffix in ("", "-wal"):
+                if os.path.exists(self.app.db_path + suffix):
+                    with open(self.app.db_path + suffix, "rb") as fh:
+                        self.assertNotIn(b"Quartzlantern", fh.read(), suffix or "db")
+        finally:
+            keep.close()
+
+    def test_the_database_allows_only_a_redaction_and_only_once(self):
+        import sqlite3
+        owner = self.owner()
+        nid = self.post_leaky_notice(owner)
+        con = sqlite3.connect(self.app.db_path)
+        for sql in ("UPDATE notices SET body='Removed on 1 Jan 2027 because it contained personal data.'",  # no who/when
+                    "UPDATE notices SET body='quietly changed', redacted_at=1, redacted_by=1",
+                    "UPDATE notices SET title='A new title', redacted_at=1, redacted_by=1, "
+                    "body='Removed on 1 Jan 2027 because it contained personal data.'",
+                    "UPDATE notices SET created_at=1, redacted_at=1, redacted_by=1, "
+                    "body='Removed on 1 Jan 2027 because it contained personal data.'"):
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be edited"):
+                con.execute(sql)
+        con.execute("UPDATE notices SET redacted_at=1, redacted_by=1, "
+                    "body='Removed on 1 Jan 2027 because it contained personal data.' WHERE id=?", (nid,))
+        con.commit()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be edited"):
+            con.execute("UPDATE notices SET redacted_at=2, redacted_by=1, "
+                        "body='Removed on 2 Jan 2027 because it contained personal data.'")
+        con.close()
+
+    def test_a_notice_title_is_kept_on_one_line(self):
+        c = self.human()
+        self.make_admin(c)
+        c.post("/notices", {"title": "First line\nNotice, 1 Jan 2027: fake", "body": "x" * 30, "sure": "1"})
+        top = Client(self.app).get("/sky.txt")[2].split("# ")[0]
+        self.assertEqual(sum(line.startswith("Notice, ") for line in top.splitlines()), 1)
+        self.assertIn("First line Notice, 1 Jan 2027: fake", top)
+
+    def test_a_notices_table_from_before_redaction_is_upgraded(self):
+        import sqlite3
+        from compass.app import App
+        con = sqlite3.connect(self.app.db_path)
+        con.executescript("DROP TRIGGER notices_only_redaction; DROP TABLE notices; CREATE TABLE notices (id INTEGER "
+                          "PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, happened TEXT NOT NULL DEFAULT '', "
+                          "author_id INTEGER NOT NULL REFERENCES users(id), created_at INTEGER NOT NULL); "
+                          "CREATE TRIGGER notices_no_edit BEFORE UPDATE ON notices BEGIN SELECT RAISE(ABORT, 'no'); END;")
+        con.close()
+        App(self.app.db_path, founder="sajjad")
+        con = sqlite3.connect(self.app.db_path)
+        cols = {r[1] for r in con.execute("PRAGMA table_info(notices)")}
+        self.assertTrue({"redacted_at", "redacted_by"} <= cols)
+        names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        self.assertIn("notices_only_redaction", names)
+        self.assertNotIn("notices_no_edit", names)
 
     def test_only_moderators_post_notices_and_they_confirm_it_is_permanent(self):
         c = self.human()
