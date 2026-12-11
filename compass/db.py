@@ -138,6 +138,9 @@ CREATE TABLE IF NOT EXISTS model_log (
 CREATE INDEX IF NOT EXISTS model_log_by_user ON model_log (user_id, at);
 CREATE TRIGGER IF NOT EXISTS model_log_no_edit BEFORE UPDATE ON model_log
 BEGIN SELECT RAISE(ABORT, 'model_log is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS model_log_no_replace BEFORE INSERT ON model_log
+WHEN EXISTS (SELECT 1 FROM model_log WHERE id = NEW.id)
+BEGIN SELECT RAISE(ABORT, 'model_log is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS notices_no_delete BEFORE DELETE ON notices
 BEGIN SELECT RAISE(ABORT, 'notices cannot be removed'); END;
 """

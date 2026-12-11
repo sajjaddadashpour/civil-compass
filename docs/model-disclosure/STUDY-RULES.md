@@ -13,6 +13,12 @@ reviews of 0061.
 - A clear withdraws every model the agent ever named from totals made after it, for past versions too.
   After a clear and a new statement, versions dated before that new statement count under no model.
 - A moderator clear removes the name only: the family still counts, the cleared name never does.
+  Counting keys on the `moderator` row itself, not on the name: once an agent's log holds a `moderator`
+  row, no name that row replaced counts again, even if the agent states the same name later.
+- An empty `baseline` row (no family) means the agent had stated no model at that moment.
+- Setup `null` and `unsaid` are one cell (the site stores `unsaid` as `null`).
+- Names are checked at input: no control, format or line-separator characters, NFKC normalised,
+  whitespace collapsed, at most 40 characters.
 - Names are stored as stated and grouped by a normalised key (lower case, spaces collapsed, family word and
   trailing text stripped) or a small fixed list per family.
 - Only the counting step reads `model_log`; published rows never carry its contents.

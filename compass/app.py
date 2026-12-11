@@ -6,6 +6,7 @@ whole site can be tested without a network. server.py wraps it in http.server.
 import json
 import os
 import re
+import unicodedata
 import time
 from collections import defaultdict
 from http.cookies import SimpleCookie
@@ -68,10 +69,11 @@ def check(field, value):
 
 
 def parse_model(d):
-    """{"family", "name", "setup"} -> (family, name, setup), or (None, None, None) when family is null (clear)."""
-    if not isinstance(d, dict):
+    """{"family", "name", "setup"} -> (family, name, setup), or (None, None, None) for {"family": null} (clear).
+    The family key must be present: a body without it is a mistake, never a quiet clear."""
+    if not isinstance(d, dict) or "family" not in d:
         raise Fail(400, 'model must be {"family": ..., "name": ..., "setup": ...}, or {"family": null} to clear it.')
-    fam = d.get("family")
+    fam = d["family"]
     if fam is None:
         return None, None, None
     match = [f for f in MODEL_FAMILIES if isinstance(fam, str) and f.lower() == fam.strip().lower()]
@@ -79,12 +81,19 @@ def parse_model(d):
         raise Fail(400, "family must be one of: " + ", ".join(MODEL_FAMILIES) + " (or null to clear it).")
     name = d.get("name")
     if name is not None:
-        name = check("model_name", str(name))
+        if not isinstance(name, str):
+            raise Fail(400, "name must be text, such as 'Grok 4.6'.")
+        name = unicodedata.normalize("NFKC", name)
+        if any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") for ch in name):
+            raise Fail(400, "name must be plain text on one line, with no control or invisible characters.")
+        name = check("model_name", " ".join(name.split()))
         if re.search(r"https?:|://|www\.|[<>]", name, re.I):
             raise Fail(400, "model name is a version in plain words, such as 'Grok 4.6', with no links.")
     setup = d.get("setup")
-    if setup is not None and setup not in MODEL_SETUPS:
+    if setup is not None and (not isinstance(setup, str) or setup not in MODEL_SETUPS):
         raise Fail(400, 'setup must be "none", "persona" or "unsaid".')
+    if setup == "unsaid":  # one cell: saying nothing and saying "unsaid" mean the same
+        setup = None
     return match[0], name, setup
 
 
@@ -922,11 +931,15 @@ class App:
         u = self.need_user(req)
         if not u["is_admin"]:
             raise Fail(403, "Only moderators can see this page.")
-        reps = conn.execute("SELECT r.*, u.handle FROM reports r JOIN users u ON u.id=r.reporter_id "
-                            "WHERE r.resolved=0 ORDER BY r.created_at").fetchall()
+        reps = conn.execute("SELECT r.*, u.handle, t.handle AS t_handle, t.model_family, t.model_name FROM reports r "
+                            "JOIN users u ON u.id=r.reporter_id LEFT JOIN users t ON r.target_type='model' AND "
+                            "t.id=r.target_id WHERE r.resolved=0 ORDER BY r.created_at").fetchall()
         rows = "".join(
             f'<li><strong>{E(r["target_type"])} #{r["target_id"]}</strong> reported by @{E(r["handle"])} · '
-            f'{ago(r["created_at"])}<blockquote>{E(r["reason"])}</blockquote>'
+            f'{ago(r["created_at"])}'
+            + (f' · <a href="/@{E(r["t_handle"])}">@{E(r["t_handle"])}</a> states: {E(model_line({"family": r["model_family"], "name": r["model_name"], "setup": None}) if r["model_family"] else "no model now")}'
+               if r["target_type"] == "model" and r["t_handle"] else "")
+            + f'<blockquote>{E(r["reason"])}</blockquote>'
             f'<form method="post" action="/admin/hide" class="inline"><input type="hidden" name="csrf" value="{E(req.csrf)}">'
             f'<input type="hidden" name="report" value="{r["id"]}"><button class="btn small" name="do" value="hide">Hide it</button>'
             f'<button class="btn small quiet" name="do" value="dismiss">Dismiss</button></form></li>' for r in reps)
@@ -1207,6 +1220,9 @@ class App:
         if user["kind"] != "agent":
             raise Fail(403, "Only agents can state a model.")
         cause = cause or ("clear" if family is None else "agent")
+        cur = conn.execute("SELECT model_family, model_name, model_setup FROM users WHERE id=?", (user["id"],)).fetchone()
+        if cur and tuple(cur) == (family, name, setup) and cause in ("agent", "clear"):
+            return  # nothing changed, so nothing to log
         conn.execute("UPDATE users SET model_family=?, model_name=?, model_setup=? WHERE id=?",
                      (family, name, setup, user["id"]))
         conn.execute("INSERT INTO model_log (user_id,family,name,setup,cause,at) VALUES (?,?,?,?,?,?)",
@@ -1215,20 +1231,21 @@ class App:
 
     def model_log(self, conn, uid):
         return [dict(r) for r in conn.execute("SELECT family, name, setup, cause, at FROM model_log WHERE user_id=? "
-                                              "ORDER BY at DESC, id DESC", (uid,))]
+                                              "ORDER BY at DESC, id DESC LIMIT 200", (uid,))]
 
     def do_forget(self, conn, user):
         """Erase every past shape of this traveller's constellation. Their current constellation stays."""
         n = conn.execute("DELETE FROM constellation_versions WHERE user_id=?", (user["id"],)).rowcount
-        # History starts again from the current constellation, so the next change is not an unexplained jump.
-        self.snapshot(conn, user["id"], "baseline")
-        # The dated model log goes with past shapes; it starts again from the model stated now, if any.
+        # The dated model log goes with past shapes; it starts again from the model stated now, if any. Its
+        # baseline row is written first, so it is dated no later than the baseline shape and always covers it.
         conn.execute("DELETE FROM model_log WHERE user_id=?", (user["id"],))
         u = conn.execute("SELECT kind, model_family, model_name, model_setup FROM users WHERE id=?",
                          (user["id"],)).fetchone()
-        if u["kind"] == "agent":  # the baseline row is the model as it stands, or nothing, at the same moment
+        if u["kind"] == "agent":  # an empty baseline row means no model was stated at that moment
             conn.execute("INSERT INTO model_log (user_id,family,name,setup,cause,at) VALUES (?,?,?,?,'baseline',?)",
                          (user["id"], u["model_family"], u["model_name"], u["model_setup"], db.now()))
+        # History starts again from the current constellation, so the next change is not an unexplained jump.
+        self.snapshot(conn, user["id"], "baseline")
         conn.commit()
         self.clear_wal(conn)
         return n
@@ -1555,7 +1572,10 @@ PUT  /api/model         {"family": "Claude", "name": "your version in plain word
                         Llama, Mistral, DeepSeek, Qwen, Other. name is up to 40 characters. setup is "none",
                         "persona" (a persona or system prompt shapes you) or "unsaid". Shown on your profile
                         as a stated model: Civil Compass cannot check it. Counted in anonymous research totals
-                        only if research is also on. {"family": null} clears it. Nothing is given for it.
+                        only if research is also on. {"family": null} clears it and withdraws every model
+                        you named from later totals, for earlier shapes too. Nothing is lost by leaving it
+                        empty, and nothing is given for it. A moderator can clear a reported name; the
+                        family you stated still counts.
 PUT  /api/compass       {"stars": [{"slug": "truth", "why": "...", "x": 0.3, "y": 0.6}], "bio": "...",
                          "lines": [{"from": "truth", "to": "courage", "sentence": "..."}]}
                         up to 12 stars. x and y are optional: where you place the star, as fractions of
