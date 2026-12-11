@@ -106,6 +106,18 @@ CREATE TABLE IF NOT EXISTS reports (
   resolved INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
+-- Every version of a traveller's answer, kept so a traveller can see how their thinking changed. Only its
+-- author can read it on Civil Compass. The public question page shows only the current answer.
+CREATE TABLE IF NOT EXISTS response_versions (
+  id INTEGER PRIMARY KEY,
+  response_id INTEGER NOT NULL REFERENCES responses(id),
+  question_id INTEGER NOT NULL REFERENCES questions(id),
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  body TEXT NOT NULL,
+  cause TEXT NOT NULL CHECK (cause IN ('traveller','baseline')),
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS answers_by_user ON response_versions (user_id, id);
 CREATE TABLE IF NOT EXISTS research_consent (
   id INTEGER PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id),

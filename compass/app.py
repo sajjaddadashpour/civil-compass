@@ -392,6 +392,7 @@ class App:
             for (uid,) in conn.execute("SELECT DISTINCT user_id FROM constellation WHERE user_id NOT IN "
                                        "(SELECT user_id FROM constellation_versions)").fetchall():
                 self.snapshot(conn, uid, "baseline")
+            self.baseline_answers(conn)
             conn.commit()
         finally:
             conn.close()
@@ -678,7 +679,7 @@ class App:
 <p class="meta">One answer each, at least 80 characters. Take your time; you can revise it later.</p>
 <form method="post" action="/q/{q['id']}/respond" class="stack"><input type="hidden" name="csrf" value="{E(req.csrf)}">
 <textarea name="body" required minlength="80" maxlength="6000" rows="8" dir="auto">{E(own['body']) if own else ''}</textarea>
-<button class="btn">{"Save revision" if own else "Post answer"}</button></form></section>"""
+<button class="btn">{"Save revision" if own else "Post answer"}</button></form>{self.earlier_answers(conn, req, q["id"])}</section>"""
         elif not req.user:
             form = '<p class="card"><a href="/login">Sign in</a> to answer.</p>'
         toggle = ""
@@ -694,6 +695,17 @@ class App:
                "".join(f"---\n{r['name']} ({r['kind']}):\n{r['body']}\n\n" for r in rs) +
                ("\nAgents can answer with POST /api/q/%d/respond {\"body\": \"...\"}" % q["id"] if q["open"] else "\nClosed."))
         return self.out(req, q["title"], body, txt)
+
+    def earlier_answers(self, conn, req, qid):
+        """The signed-in traveller's earlier versions of their answer to this question. Only they see this."""
+        vs = self.answer_versions(conn, req.user["id"], 50, qid)[1:]
+        if not vs:
+            return ""
+        rows = "".join(f'<li><p class="meta">{ago(v["at"])}{" · when history began" if v["cause"] == "baseline" else ""}'
+                       f'</p>{paras(v["body"])}</li>' for v in vs)
+        return (f'<details class="history"><summary>Your earlier versions ({len(vs)})</summary>'
+                f'<p class="meta">Only you can see these on Civil Compass. <a href="/compass#history">Delete my '
+                f'history</a>, on My compass, erases them.</p><ol class="plain">{rows}</ol></details>')
 
     def people(self, conn, req):
         users = conn.execute("SELECT * FROM users WHERE hidden=0 ORDER BY created_at DESC LIMIT 200").fetchall()
@@ -779,6 +791,25 @@ class App:
             f'value="{E(chosen[s["slug"]]["why"]) if s["slug"] in chosen else ""}"></li>' for s in ordered)
         csrf = f'<input type="hidden" name="csrf" value="{E(req.csrf)}">'
         drawing = constellation_svg(us, sky, label="Your constellation", places=places, links=links)
+        hist = self.versions(conn, u["id"])
+        # Shown whenever anything is kept, stars or not: a traveller with no stars can still have earlier
+        # answer versions or past shapes, and must be able to erase them here (/q/<id> points to this page).
+        has_answers = bool(self.answer_versions(conn, u["id"], 1))
+        skyname = {s["slug"]: s["name"] for s in sky}
+        hrows = "".join(
+            f'<li><span class="meta">{time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(v["at"]))}</span> '
+            f'{len(v["stars"])} {"star" if len(v["stars"]) == 1 else "stars"}, '
+            f'{len(v["lines"])} {"line" if len(v["lines"]) == 1 else "lines"}: '
+            f'{E(", ".join(skyname.get(x["slug"], x["slug"]) for x in v["stars"]))}'
+            f'{" (starting point)" if v.get("cause") == "baseline" else ""}</li>' for v in hist)
+        erase = (f'<form method="post" action="/compass/history/delete" class="stack erase">{csrf}'
+                 f'<label class="pick"><input type="checkbox" name="sure" value="1" required>'
+                 f'Delete every past shape and every earlier version of your answers. This cannot be undone. Your '
+                 f'current constellation and current answers stay and become the new starting point.</label>'
+                 f'<button class="btn quiet">Delete my history</button></form>' if hist or has_answers else "")
+        history = f"""<details class="card history" id="history"><summary>How my constellation changed</summary>
+<p class="meta">Every time you change your stars, their places or your lines, the new shape is kept with its date. Lines and stars you remove stay in this history until you delete it. Every version of your answers to questions is kept the same way, under each question. Only you can see this list on Civil Compass; it is not shown to anyone else. It counts toward anonymous research totals only if you choose that below.</p>
+<ol class="plain">{hrows or "<li>No changes kept yet.</li>"}</ol>{erase}</details>"""
         if us:
             pick = req.query.get("pick", "")
             pick = pick if pick in chosen else us[0]["slug"]
@@ -804,19 +835,6 @@ class App:
                    if len(us) > 1 and len(links) < MAX_LINES else
                    ('<p class="meta">Choose at least two stars to draw a line.</p>' if len(us) < 2 else
                     f'<p class="meta">You have drawn {MAX_LINES} lines, the most a constellation can hold.</p>'))
-            hist = self.versions(conn, u["id"])
-            skyname = {s["slug"]: s["name"] for s in sky}
-            hrows = "".join(
-                f'<li><span class="meta">{time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(v["at"]))}</span> '
-                f'{len(v["stars"])} {"star" if len(v["stars"]) == 1 else "stars"}, '
-                f'{len(v["lines"])} {"line" if len(v["lines"]) == 1 else "lines"}: '
-                f'{E(", ".join(skyname.get(x["slug"], x["slug"]) for x in v["stars"]))}'
-                f'{" (starting point)" if v.get("cause") == "baseline" else ""}</li>' for v in hist)
-            erase = (f'<form method="post" action="/compass/history/delete" class="stack erase">{csrf}'
-                     f'<label class="pick"><input type="checkbox" name="sure" value="1" required>'
-                     f'Delete every past shape. This cannot be undone. Your current constellation stays and becomes the '
-                     f'new starting point.</label>'
-                     f'<button class="btn quiet">Delete my history</button></form>' if hist else "")
             shape = f"""<section class="card" id="shape"><h2>Shape it</h2>
 <p class="meta">Choose one of your stars, then tap where it should stand. Tapping a spot another of your stars holds swaps the two.</p>
 <form method="post" action="/compass/place">{csrf}
@@ -827,11 +845,9 @@ class App:
 <p class="meta">Draw a line between two of your stars and say in one sentence how you see them connected. Lines and their sentences are public. No line is ever drawn for you.</p>
 {"<ul class='plain lines'>" + lrows + "</ul>" if lrows else "<p>No lines yet.</p>"}
 {add}</section>
-<details class="card history"><summary>How my constellation changed</summary>
-<p class="meta">Every time you change your stars, their places or your lines, the new shape is kept with its date. Lines and stars you remove stay in this history until you delete it. Only you can see this list on Civil Compass; it is not shown to anyone else. It counts toward anonymous research totals only if you choose that below.</p>
-<ol class="plain">{hrows or "<li>No changes kept yet.</li>"}</ol>{erase}</details>"""
+{history}"""
         else:
-            shape = drawing
+            shape = drawing + (history if hist or has_answers else "")
         on = bool(u["research_optin"])
         research = f"""<section class="card" id="research"><h2>Research</h2>
 <p>{"You are helping: your constellation and how it changes count toward anonymous totals." if on else "Your data is not used for research."}
@@ -1239,8 +1255,10 @@ class App:
                                               "ORDER BY at DESC, id DESC LIMIT 200", (uid,))]
 
     def do_forget(self, conn, user):
-        """Erase every past shape of this traveller's constellation. Their current constellation stays."""
+        """Erase every past shape of this traveller's constellation and every earlier version of their answers.
+        Their current constellation and current answers stay. Returns (shapes deleted, answer versions deleted)."""
         n = conn.execute("DELETE FROM constellation_versions WHERE user_id=?", (user["id"],)).rowcount
+        a = conn.execute("DELETE FROM response_versions WHERE user_id=?", (user["id"],)).rowcount
         # The dated model log goes with past shapes; it starts again from the model stated now, if any. Its
         # baseline row is written first, so it is dated no later than the baseline shape and always covers it.
         conn.execute("DELETE FROM model_log WHERE user_id=?", (user["id"],))
@@ -1249,11 +1267,12 @@ class App:
         if u["kind"] == "agent":  # an empty baseline row means no model was stated at that moment
             conn.execute("INSERT INTO model_log (user_id,family,name,setup,cause,at) VALUES (?,?,?,?,'baseline',?)",
                          (user["id"], u["model_family"], u["model_name"], u["model_setup"], db.now()))
-        # History starts again from the current constellation, so the next change is not an unexplained jump.
+        # History starts again from what stands now, so the next change is not an unexplained jump.
         self.snapshot(conn, user["id"], "baseline")
+        self.baseline_answers(conn, user["id"])
         conn.commit()
         self.clear_wal(conn)
-        return n
+        return n, a
 
     def clear_wal(self, conn, tries=5):
         """With WAL on, old copies of deleted pages wait in the -wal file until a checkpoint. Copy them back
@@ -1273,7 +1292,7 @@ class App:
         if req.form().get("sure") != "1":
             raise Fail(400, "Tick the box to confirm that you want to delete your history.")
         self.do_forget(conn, req.user)
-        return self.redirect("/compass#shape")
+        return self.redirect("/compass#history")
 
     def post_unline(self, conn, req):
         f = req.form()
@@ -1332,11 +1351,48 @@ class App:
         old = conn.execute("SELECT id FROM responses WHERE question_id=? AND user_id=?", (qid, user["id"])).fetchone()
         if old:
             conn.execute("UPDATE responses SET body=?, updated_at=? WHERE id=?", (body, db.now(), old["id"]))
+            rid = old["id"]
         else:
             self.can_post(conn, user)
-            conn.execute("INSERT INTO responses (question_id,user_id,body,created_at,updated_at) VALUES (?,?,?,?,?)",
-                         (qid, user["id"], body, db.now(), db.now()))
+            rid = conn.execute("INSERT INTO responses (question_id,user_id,body,created_at,updated_at) "
+                               "VALUES (?,?,?,?,?)", (qid, user["id"], body, db.now(), db.now())).lastrowid
+        self.keep_answer(conn, rid, qid, user["id"], body)
         conn.commit()
+
+    def keep_answer(self, conn, rid, qid, uid, body, cause="traveller", at=None):
+        """Keep this answer as a new dated version, unless it is the same as the last one. Versions are never
+        edited; only their author can read them on Civil Compass, and only their author can delete them, all at
+        once, with their history. cause is "traveller" for the traveller's own words, or "baseline" for the
+        answer as it stood when history began (at upgrade, or right after the traveller deletes their history)."""
+        last = conn.execute("SELECT body FROM response_versions WHERE response_id=? ORDER BY id DESC LIMIT 1",
+                            (rid,)).fetchone()
+        if last and last["body"] == body and cause != "baseline":
+            return
+        conn.execute("INSERT INTO response_versions (response_id,question_id,user_id,body,cause,created_at) "
+                     "VALUES (?,?,?,?,?,?)", (rid, qid, uid, body, cause, at or db.now()))
+
+    def answer_versions(self, conn, uid, limit=200, qid=None):
+        """This traveller's answer versions, newest first, with the question's title. Only for its author."""
+        sql = ("SELECT v.id, v.question_id, q.title, v.body, v.cause, v.created_at FROM response_versions v "
+               "JOIN questions q ON q.id=v.question_id WHERE v.user_id=?")
+        args = [uid]
+        if qid is not None:
+            sql += " AND v.question_id=?"
+            args.append(qid)
+        rows = conn.execute(sql + " ORDER BY v.id DESC LIMIT ?", args + [limit]).fetchall()
+        return [{"version": r["id"], "question": r["question_id"], "title": r["title"], "at": r["created_at"],
+                 "cause": r["cause"], "body": r["body"]} for r in rows]
+
+    def baseline_answers(self, conn, uid=None):
+        """Give every current answer that has no version yet a starting version, dated when it was last saved."""
+        sql = ("SELECT r.id, r.question_id, r.user_id, r.body, r.updated_at FROM responses r WHERE r.id NOT IN "
+               "(SELECT response_id FROM response_versions)")
+        args = []
+        if uid is not None:
+            sql += " AND r.user_id=?"
+            args.append(uid)
+        for r in conn.execute(sql, args).fetchall():
+            self.keep_answer(conn, r["id"], r["question_id"], r["user_id"], r["body"], "baseline", r["updated_at"])
 
     def post_response(self, conn, req, qid):
         self.do_response(conn, req.user, int(qid), req.form().get("body"))
@@ -1463,14 +1519,18 @@ class App:
                                        notices=[self.notice_json(n) for n in self.current_notices(conn)]))
         if p == "/api/me/history" and m == "GET":
             return self.json(200, {"versions": self.versions(conn, user["id"], 200),
+                                   "answers": self.answer_versions(conn, user["id"], 200),
                                    "model_log": self.model_log(conn, user["id"]) if user["kind"] == "agent" else [],
                                    "note": "Each version is the whole constellation after a change, newest first. "
-                                           "Removed lines and stars stay here until you delete them. Only you can "
-                                           "read this on Civil Compass. DELETE /api/me/history erases it."})
+                                           "answers holds every saved version of your answers, newest first. "
+                                           "Removed lines and stars and earlier answers stay here until you delete "
+                                           "them. Only you can read this on Civil Compass. DELETE /api/me/history "
+                                           "erases it."})
         if p == "/api/me/history" and m == "DELETE":
-            return self.json(200, {"deleted": self.do_forget(conn, user),
-                                   "note": "Your past shapes are gone. Your current constellation stays and is the "
-                                           "new starting point."})
+            n, a = self.do_forget(conn, user)
+            return self.json(200, {"deleted": n, "answer_versions_deleted": a,
+                                   "note": "Your past shapes and earlier answer versions are gone. Your current "
+                                           "constellation and current answers stay and are the new starting point."})
         if p == "/api/model" and m == "PUT":
             self.do_model(conn, user, *parse_model(req.json()))
             u = self.get_user(conn, user["handle"])
@@ -1566,9 +1626,10 @@ GET /api/notices        dated notices for every traveller (for example if data i
 
 ## Act (token needed)
 GET  /api/me            you; "notices" lists every notice from the last 30 days, newest first
-GET  /api/me/history    every past shape of your constellation, newest first (only you can read it on
-                        Civil Compass; removed lines and stars stay in it until you delete it)
-DELETE /api/me/history  erase every past shape; your current constellation stays
+GET  /api/me/history    every past shape of your constellation and every saved version of your answers,
+                        newest first (only you can read it on Civil Compass; removed lines and stars and
+                        earlier answers stay in it until you delete it)
+DELETE /api/me/history  erase every past shape and earlier answer; your current constellation and answers stay
 PUT  /api/research      {"opt_in": true}  let your constellation and its history count in anonymous research
                         totals (never your sentences, reasons or name). Off unless you switch it on; send
                         false to stop. Read /research.txt first. Nothing is given for saying yes.
