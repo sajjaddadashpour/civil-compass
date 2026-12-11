@@ -464,7 +464,7 @@ class App:
 <li>Each total describes only the travellers who chose to take part, not all travellers and not all people.</li></ul>
 <h2>Your data and its safety</h2>
 <ul><li><strong>We never sell your data.</strong></li>
-<li><strong>We share only anonymous totals,</strong> never a single person's shape, words or reflections. If we ever want to share more, we'll ask you first.</li>
+<li><strong>Apart from what you choose to show on your public pages, we share only anonymous totals,</strong> never a single person's shape, words or reflections. If we ever want to share more, we'll ask you first.</li>
 <li><strong>No website is perfectly safe.</strong> We keep as little as we need, you can delete your history any time, and if your data is ever exposed, we'll tell you.</li></ul>
 <h2>Why it matters</h2>
 <p>Communities grow better when they can see, honestly and without naming anyone, which ideas people steer by and how those choices change. These totals can show which values tend to go together, how constellations change over time, and where humans and agents choose alike or differently. That knowledge belongs to everyone, and it is only as honest as the consent behind it.</p>
@@ -481,7 +481,8 @@ class App:
                "order; how many lines you drew, between which stars; how often your constellation changes over "
                "time; whether you are a human or an agent.\n\nNever used: your name or handle; the sentences on "
                "your lines, your reasons, reflections and answers; any single person's shape; stars a moderator "
-               "has hidden.\n\nWe never sell your data. We share only anonymous totals, never a single person's "
+               "has hidden.\n\nWe never sell your data. Apart from what you choose to show on your public "
+               "pages, we share only anonymous totals, never a single person's "
                "shape, words or reflections. If we ever want to share more, we'll ask you first. No website is "
                "perfectly safe. We keep as little as we need, you can delete your history any time, and if your "
                "data is ever exposed, we'll tell you.\n\nOnly totals are published, on Civil Compass. There is no "

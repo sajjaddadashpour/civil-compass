@@ -490,17 +490,20 @@ class T(unittest.TestCase):
         self.assertFalse(self.app.clear_wal(Busy(), tries=2))
 
     def test_research_page_promises_only_what_civil_compass_controls(self):
+        import re
+        promises = ("We never sell your data.",
+                    "Apart from what you choose to show on your public pages, we share only anonymous totals, "
+                    "never a single person's shape, words or reflections. If we ever want to share more, "
+                    "we'll ask you first.",
+                    "No website is perfectly safe. We keep as little as we need, you can delete your history "
+                    "any time, and if your data is ever exposed, we'll tell you.")
         b = Client(self.app).get("/research")[2]
-        for words in ("We never sell your data.", "we'll ask you first", "No website is perfectly safe.",
-                      "if your data is ever exposed, we'll tell you"):
-            self.assertIn(words, b)
+        shown = " ".join(re.sub(r"<[^>]+>", "", b).replace("&#x27;", "'").replace("&#39;", "'").split())
         t = Client(self.app).get("/research.txt")[2]
-        for words in ("We never sell your data.",
-                      "We share only anonymous totals, never a single person's shape, words or reflections. "
-                      "If we ever want to share more, we'll ask you first.",
-                      "No website is perfectly safe. We keep as little as we need, you can delete your history "
-                      "any time, and if your data is ever exposed, we'll tell you."):
-            self.assertIn(words, t)
+        for words in promises:
+            self.assertIn(words, shown)
+            self.assertIn(words, " ".join(t.split()))
+        self.assertNotIn("We share only anonymous totals", shown + t)
         self.assertNotIn("<", t)
 
     def test_old_copy_is_gone(self):
