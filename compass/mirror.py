@@ -39,6 +39,12 @@ FREE_REST_DAYS = 30         # one mirror a month for everyone, for now
 PRO_REST_DAYS = 7           # kept for a later Pro plan; not used yet
 THRESHOLD = 5               # change score needed since the last mirror
 DAY = 86400
+MIN_QUOTE_WORDS = 3         # a quotation shorter than this proves little about where it came from
+
+# Checked on the traveller's own recent writing before anything is sent: a match pauses Mirror with no call at
+# all. The model is also told to pause, but this keeps the plainest cases from ever leaving the site.
+DISTRESS = re.compile(r"\b(kill(ing)? myself|end(ing)? my life|want(ed)? to die|wish I (was|were) dead|"
+                      r"suicid\w*|self[- ]?harm\w*|hurt(ing)? myself|no reason to live|better off dead)\b", re.I)
 
 PAUSE_NOTE = ("Some of what you wrote recently sounds heavy, so Mirror is not writing about it. If you are "
               "struggling, or thinking about harming yourself, please reach out to someone you trust or to a "
@@ -55,8 +61,11 @@ this period, so they can see their own thinking over time.
 
 Rules, all of them strict:
 - Their words first. Quote their own words, with dates. Copy every quotation exactly, character for character, \
-from the data, and list every quotation in "quotes". Never put anything in quotation marks that is not in the \
-data word for word.
+from one piece of their writing (a reason, a line's sentence, their path writing or an answer), and list every \
+quotation in "quotes". Each quotation is at least three words and comes from a single piece; never join words \
+from two pieces. Star names and question titles are context, not their writing: never put them in quotation \
+marks. Never put anything in quotation marks that is not in their writing word for word.
+- All dates in the data are UTC.
 - Describe, never judge. No good or bad, better or worse, growth or decline, progress, right or wrong, about any \
 value, belief or change. No praise.
 - No labels about the person. No personality types, diagnoses, motives or feelings that they did not write \
@@ -121,7 +130,9 @@ class Config:
     def client(self):
         if self._client is None:
             import anthropic  # only needed when Mirror actually runs
-            self._client = anthropic.Anthropic(api_key=self.key, max_retries=1, timeout=180.0)
+            # No automatic retries: every call is reserved in the ledger first, so a silent retry could bill
+            # twice for one reservation.
+            self._client = anthropic.Anthropic(api_key=self.key, max_retries=0, timeout=180.0)
         return self._client
 
 
@@ -177,12 +188,19 @@ def _words(s):
     return set(re.findall(r"\w+", (s or "").lower()))
 
 
-def _stars(shape):
-    return {s["slug"]: s for s in shape.get("stars", []) if not s.get("hidden")}
+def hidden_slugs(conn):
+    """Stars a moderator has hidden now. A star hidden after a snapshot was taken is still marked visible in that
+    snapshot, so every read filters by the star's current state too."""
+    return {r["slug"] for r in conn.execute("SELECT slug FROM stars WHERE hidden=1")}
 
 
-def _lines(shape):
-    return {(l["from"], l["to"]): l for l in shape.get("lines", []) if not l.get("hidden")}
+def _stars(shape, hidden=()):
+    return {s["slug"]: s for s in shape.get("stars", []) if not s.get("hidden") and s["slug"] not in hidden}
+
+
+def _lines(shape, hidden=()):
+    return {(l["from"], l["to"]): l for l in shape.get("lines", [])
+            if not l.get("hidden") and l["from"] not in hidden and l["to"] not in hidden}
 
 
 def shape_at(conn, uid, t):
@@ -198,8 +216,8 @@ def shape_now(conn, uid):
     return json.loads(r["shape"]) if r else {"stars": [], "lines": []}
 
 
-def shape_score(old, new):
-    a, b = _stars(old), _stars(new)
+def shape_score(old, new, hidden=()):
+    a, b = _stars(old, hidden), _stars(new, hidden)
     score = 3 * len(set(a) ^ set(b))
     for slug in set(a) & set(b):
         nw = _words(b[slug].get("why"))
@@ -209,14 +227,14 @@ def shape_score(old, new):
         if None not in (pa.get("x"), pa.get("y"), pb.get("x"), pb.get("y")):
             if ((pa["x"] - pb["x"]) ** 2 + (pa["y"] - pb["y"]) ** 2) ** 0.5 > 0.25:
                 score += 1
-    la, lb = _lines(old), _lines(new)
+    la, lb = _lines(old, hidden), _lines(new, hidden)
     score += len(set(la) ^ set(lb))
     score += sum(1 for k in set(la) & set(lb) if la[k]["sentence"] != lb[k]["sentence"])
     return score
 
 
 def change_score(conn, uid, since):
-    score = shape_score(shape_at(conn, uid, since), shape_now(conn, uid))
+    score = shape_score(shape_at(conn, uid, since), shape_now(conn, uid), hidden_slugs(conn))
     score += 2 * conn.execute("SELECT COUNT(*) FROM reflections WHERE user_id=? AND hidden=0 AND created_at>?",
                               (uid, since)).fetchone()[0]
     score += 2 * conn.execute("SELECT COUNT(*) FROM response_versions v JOIN responses r ON r.id=v.response_id "
@@ -248,32 +266,39 @@ def _day(t):
 
 
 def gather(conn, uid, since):
-    """The traveller's own data for one mirror, and every string of theirs a quotation may come from."""
+    """The traveller's own data for one mirror; every piece of their own writing a quotation may come from (star
+    names and question titles are context and are not quotable); and their writing from this period, which is
+    checked for distress before anything is sent."""
     names = {r["slug"]: (r["name"], r["statement"]) for r in conn.execute("SELECT slug, name, statement FROM stars")}
-    corpus = []
+    hidden = hidden_slugs(conn)
+    corpus, recent = [], []
 
     def star_view(shape):
         out = []
-        for s in sorted(_stars(shape).values(), key=lambda s: s.get("position", 0)):
+        for s in sorted(_stars(shape, hidden).values(), key=lambda s: s.get("position", 0)):
             name = names.get(s["slug"], (s["slug"], ""))[0]
-            corpus.extend([name, s.get("why") or ""])
+            corpus.append(s.get("why") or "")
             out.append({"star": name, "why": s.get("why") or "",
                         "place": None if s.get("x") is None else [round(s["x"], 2), round(s["y"], 2)]})
         return out
 
     def line_view(shape):
         out = []
-        for (a, b), l in sorted(_lines(shape).items()):
+        for (a, b), l in sorted(_lines(shape, hidden).items()):
             corpus.append(l["sentence"])
             out.append({"from": names.get(a, (a,))[0], "to": names.get(b, (b,))[0], "sentence": l["sentence"]})
         return out
 
     now_shape = shape_now(conn, uid)
-    data = {"today": _day(db.now()), "period_start": _day(since) if since else "the beginning",
+    data = {"dates": "UTC", "today": _day(db.now()), "period_start": _day(since) if since else "the beginning",
             "sky_now": {"stars": star_view(now_shape), "lines": line_view(now_shape)}}
+    before = shape_at(conn, uid, since) if since else {"stars": [], "lines": []}
     if since:
-        before = shape_at(conn, uid, since)
         data["sky_at_period_start"] = {"stars": star_view(before), "lines": line_view(before)}
+    old_whys = {k: v.get("why") for k, v in _stars(before, hidden).items()}
+    recent.extend(v.get("why") or "" for k, v in _stars(now_shape, hidden).items() if v.get("why") != old_whys.get(k))
+    old_lines = {k: v["sentence"] for k, v in _lines(before, hidden).items()}
+    recent.extend(v["sentence"] for k, v in _lines(now_shape, hidden).items() if v["sentence"] != old_lines.get(k))
     changes = []
     for r in conn.execute("SELECT created_at, shape FROM constellation_versions WHERE user_id=? AND created_at>? "
                           "ORDER BY id DESC LIMIT 60", (uid, since)).fetchall()[::-1]:
@@ -284,6 +309,7 @@ def gather(conn, uid, since):
     for r in conn.execute("SELECT body, public, created_at FROM reflections WHERE user_id=? AND hidden=0 AND "
                           "created_at>? ORDER BY created_at DESC LIMIT 30", (uid, since)).fetchall()[::-1]:
         corpus.append(r["body"][:3000])
+        recent.append(r["body"])
         writing.append({"date": _day(r["created_at"]), "public": bool(r["public"]), "text": r["body"][:3000]})
     data["path_writing_in_period"] = writing
     earlier = []
@@ -297,11 +323,14 @@ def gather(conn, uid, since):
     for r in conn.execute("SELECT r.id, q.title, r.body, r.updated_at FROM responses r JOIN questions q ON "
                           "q.id=r.question_id WHERE r.user_id=? AND r.hidden=0 ORDER BY r.updated_at DESC LIMIT 20",
                           (uid,)).fetchall():
-        corpus.extend([r["title"], r["body"][:3000]])
+        corpus.append(r["body"][:3000])
+        if r["updated_at"] > since:
+            recent.append(r["body"])
         vs = conn.execute("SELECT body, created_at FROM response_versions WHERE response_id=? AND created_at>? "
                           "AND cause='traveller' ORDER BY id", (r["id"], since)).fetchall()
         for v in vs:
             corpus.append(v["body"][:3000])
+            recent.append(v["body"])
         answers.append({"question": r["title"], "answer_now": r["body"][:3000], "last_saved": _day(r["updated_at"]),
                         "versions_in_period": [{"date": _day(v["created_at"]), "text": v["body"][:3000]} for v in vs]})
     data["answers"] = answers
@@ -309,7 +338,11 @@ def gather(conn, uid, since):
         {"date": _day(r["created_at"]), "text": r["body"]} for r in conn.execute(
             "SELECT body, created_at FROM mirrors WHERE user_id=? AND kind='mirror' ORDER BY id DESC LIMIT 2",
             (uid,)).fetchall()[::-1]]
-    return data, [c for c in corpus if c]
+    return data, [c for c in corpus if c], [t for t in recent if t]
+
+
+def sounds_heavy(texts):
+    return any(DISTRESS.search(t) for t in texts)
 
 
 # ---------- checks on what the model wrote ----------
@@ -323,11 +356,15 @@ def check(text, quotes, corpus, star_names):
     words = len(text.split())
     if words < 60 or words > 350:
         return f"length {words} words"
-    hay = _norm("\n".join(corpus))
+    pieces = [_norm(c) for c in corpus]
     found = [m.group(1) for m in QUOTED.finditer(text)]
     for q in list(quotes) + found:
         qn = _norm(q).strip(" .,;:!?")
-        if qn and qn not in hay:
+        if not qn:
+            continue
+        if len(qn.split()) < MIN_QUOTE_WORDS:
+            return "a quotation is too short to check"
+        if not any(qn in p for p in pieces):  # each quotation must sit inside one piece of their writing
             return "a quotation is not in their words"
     rest = QUOTED.sub(" ", text)
     for name in sorted(star_names, key=len, reverse=True):
@@ -394,7 +431,12 @@ def write(conn, cfg, uid):
         if not ok:
             return why
         since = user["mirror_last_at"] or 0
-        data, corpus = gather(conn, uid, since)
+        data, corpus, recent = gather(conn, uid, since)
+        if sounds_heavy(recent):  # nothing is sent and nothing is spent
+            _keep(conn, uid, "pause", PAUSE_NOTE, since)
+            conn.execute("UPDATE users SET mirror_last_at=? WHERE id=?", (db.now(), uid))
+            conn.commit()
+            return "pause"
         star_names = [s["star"] for s in data["sky_now"]["stars"]]
         messages = [{"role": "user", "content": "The traveller's data:\n" + json.dumps(data, ensure_ascii=False)}]
         outcome = "skipped"

@@ -280,6 +280,85 @@ class M(unittest.TestCase):
         self.assertNotIn("Moderated words", sent)
         self.assertIn("A private note I kept.", sent)
 
+    def test_star_hidden_after_a_snapshot_is_never_sent(self):
+        fake = Fake([reply()])
+        app = self.app(fake)
+        c, tok = self.traveller(app)
+        stars = [{"slug": k, "why": v} for k, v in WHYS.items()] + [{"slug": "growth", "why": "Words about growth."}]
+        lines = [{"from": "truth", "to": "growth", "sentence": "A line that touches the hidden star."},
+                 {"from": "truth", "to": "courage", "sentence": "Truth needs courage to be said."}]
+        self.assertEqual(c.api("PUT", "/api/compass", {"stars": stars, "lines": lines}, tok)[0], 200)
+        conn = self.conn()
+        conn.execute("UPDATE stars SET hidden=1 WHERE slug='growth'")  # after the snapshot was saved
+        conn.commit()
+        conn.close()
+        mirror.run_due(self.path, app.mirror)
+        sent = json.dumps(fake.sent[0]["messages"])
+        for words in ("Words about growth", "touches the hidden star", "Growth"):
+            self.assertNotIn(words, sent)
+        self.assertIn("Truth needs courage to be said.", sent)
+
+    def test_quotes_must_be_their_own_writing_in_one_piece(self):
+        corpus = list(WHYS.values())
+        # A question title or a star name is context, not their writing.
+        conn_title = "Is it ever right to lie to protect someone?"
+        self.assertIn("not in their words", mirror.check(GOOD + f' You answered "{conn_title}"', [], corpus, []))
+        self.assertIn("too short", mirror.check(GOOD + ' You chose "Truth".', [], corpus, ["Truth"]))
+        # Words stitched from two pieces are refused, though each part is theirs.
+        stitched = "I would rather be trusted than liked. Fear is the price"
+        self.assertIn("not in their words", mirror.check(GOOD, [stitched], corpus, []))
+        self.assertIn("too short", mirror.check(GOOD + ' You wrote "rather be".', [], corpus, []))
+        self.assertEqual(mirror.check(GOOD, corpus, corpus, []), "")
+
+    def test_titles_and_star_names_are_not_quotable(self):
+        fake = Fake([reply()])
+        app = self.app(fake)
+        c, tok = self.traveller(app)
+        self.assertEqual(c.api("POST", "/api/q/1/respond", {"body": "My answer, in my own words. " + "z" * 80},
+                               tok)[0], 200)
+        conn = self.conn()
+        title = conn.execute("SELECT title FROM questions WHERE id=1").fetchone()[0]
+        _, corpus, _ = mirror.gather(conn, conn.execute("SELECT id FROM users WHERE handle='zephyrine'")
+                                     .fetchone()[0], 0)
+        conn.close()
+        self.assertNotIn(title, corpus)
+        self.assertNotIn("Truth", corpus)
+        self.assertIn(WHYS["truth"], corpus)
+        self.assertTrue(any(x.startswith("My answer, in my own words.") for x in corpus))
+
+    def test_heavy_writing_pauses_before_anything_is_sent(self):
+        fake = Fake([reply()])
+        app = self.app(fake)
+        c, tok = self.traveller(app)
+        c.api("POST", "/api/path", {"body": "Some days I feel there is no reason to live."}, tok)
+        self.assertEqual(list(mirror.run_due(self.path, app.mirror).values()), ["pause"])
+        self.assertEqual((fake.creates, self.spend_rows()), (0, []))
+        [m] = c.api("GET", "/api/me/mirror", token=tok)[1]["mirrors"]
+        self.assertEqual((m["kind"], m["body"]), ("pause", mirror.PAUSE_NOTE))
+        self.assertEqual(mirror.run_due(self.path, app.mirror), {})  # the rest starts, so it does not repeat
+
+    def test_no_automatic_retries(self):
+        import sys
+        import types
+        made = {}
+        fake_mod = types.SimpleNamespace(Anthropic=lambda **kw: made.update(kw) or object())
+        with mock.patch.dict(sys.modules, {"anthropic": fake_mod}):
+            mirror.Config(key="k").client()
+        self.assertEqual(made["max_retries"], 0)
+
+    def test_promise_names_the_exception_and_mirror_links_it(self):
+        app = self.app(Fake([]))
+        c = Client(app)
+        research = c.get("/research")[2]
+        self.assertIn('id="your-data"', research)
+        self.assertIn("the AI model that writes it", research)
+        self.assertIn("the AI model that writes it", c.get("/research.txt")[2])
+        c.post("/signup", {"handle": "ana", "name": "Ana", "password": "correct horse", "rules": "1"}, csrf=False)
+        page = c.get("/mirror")[2]
+        self.assertIn('href="/research#your-data"', page)
+        self.assertIn("titles of the questions you answered", page)
+        self.assertIn("to describe, not to judge", page)
+
     def test_web_pages_and_deleting(self):
         fake = Fake([reply()])
         app = self.app(fake)

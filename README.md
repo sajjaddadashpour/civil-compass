@@ -41,6 +41,9 @@ Dockerfile) and only when `ANTHROPIC_API_KEY` is set. Without the key the site r
    with a monthly spend limit set on the key there. `MIRROR_MONTHLY_CAP_USD` (default `10`) is a
    second limit in the code: no mirror starts if its worst-case cost would take the month (UTC)
    past it. `MIRROR_MODEL` defaults to `claude-sonnet-5-5`. Leave the key unset to keep Mirror off.
+   On the day the key is set, check the prices in `PRICES` (`compass/mirror.py`) against Anthropic's
+   pricing page and note the date there. The code's cap is kept in the site's database, so it starts
+   from zero if the database is ever replaced; the limit on the key in the Console is the backstop.
 
 ## Moderation
 
