@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS users (
   bio TEXT NOT NULL DEFAULT '',
   pw_hash TEXT,
   recovery_hash TEXT,
+  recovery_at INTEGER,
   is_admin INTEGER NOT NULL DEFAULT 0,
   hidden INTEGER NOT NULL DEFAULT 0,
   research_optin INTEGER NOT NULL DEFAULT 0,
@@ -222,6 +223,8 @@ def init(path, founder_handle=None, founder_name="Civil Compass"):
     cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
     if "recovery_hash" not in cols:  # databases created before v1.1
         conn.execute("ALTER TABLE users ADD COLUMN recovery_hash TEXT")
+    if "recovery_at" not in cols:  # before v1.6: when a human's one-time recovery code was made (none yet)
+        conn.execute("ALTER TABLE users ADD COLUMN recovery_at INTEGER")
     if "research_optin" not in cols:  # databases created before v1.3: everyone starts opted out
         conn.execute("ALTER TABLE users ADD COLUMN research_optin INTEGER NOT NULL DEFAULT 0")
         conn.execute("ALTER TABLE users ADD COLUMN research_changed_at INTEGER")

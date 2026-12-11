@@ -7,6 +7,7 @@ import json
 import os
 import re
 import unicodedata
+import threading
 import time
 from collections import defaultdict
 from http.cookies import SimpleCookie
@@ -166,15 +167,36 @@ class App:
         db.init(db_path, founder, founder_name)
         self.seed_baselines()
         self.hits = defaultdict(list)  # (bucket, ip) -> timestamps
+        self.hits_lock = threading.Lock()  # the server answers requests in parallel threads
+        self.dummy_hash = auth.hash_password(auth.new_secret())  # hashed against when there is nothing to check
 
     # ---------- plumbing ----------
     def rate(self, bucket, ip, limit, window):
+        self.rate_take(bucket, ip, limit, window)
+
+    def rate_take(self, bucket, ip, limit, window, msg="Too many attempts. Please wait and try again later."):
+        """Reserve one attempt for this address, or refuse once `limit` were taken in the last `window` seconds.
+        Check and reserve happen together under a lock, before any slow password hash, so requests sent in
+        parallel can't all slip past the check. Returns the reservation, for rate_refund."""
         t = time.time()
         k = (bucket, ip)
-        self.hits[k] = [x for x in self.hits[k] if t - x < window]
-        if len(self.hits[k]) >= limit:
-            raise Fail(429, "Too many attempts. Please wait and try again later.")
-        self.hits[k].append(t)
+        with self.hits_lock:
+            if len(self.hits) > 20000:  # forget addresses with nothing recent, so memory stays bounded
+                for key in [key for key, v in self.hits.items() if not v or t - v[-1] > DAY]:
+                    del self.hits[key]
+            self.hits[k] = [x for x in self.hits[k] if t - x < window]
+            if len(self.hits[k]) >= limit:
+                raise Fail(429, msg)
+            self.hits[k].append(t)
+        return t
+
+    def rate_refund(self, bucket, ip, t):
+        """Give back a reservation: used when the password or code was right, so only wrong ones count."""
+        with self.hits_lock:
+            try:
+                self.hits[(bucket, ip)].remove(t)
+            except ValueError:
+                pass
 
     def handle(self, method, target, headers, body=b"", ip="0.0.0.0"):
         req = Req(method, target, headers, body, ip)
@@ -284,6 +306,8 @@ class App:
             ("GET", r"/people", self.people), ("GET", r"/@([a-z0-9_-]+)", self.profile),
             ("GET", r"/compass", self.compass), ("GET", r"/path", self.path_page),
             ("GET", r"/arrive", self.arrive_page), ("GET", r"/signup", self.signup_form), ("GET", r"/login", self.login_form),
+            ("GET", r"/reset", self.reset_form), ("POST", r"/reset", self.reset),
+            ("POST", r"/compass/recovery", self.post_recovery),
             ("GET", r"/admin", self.admin), ("GET", r"/notices", self.notices),
             ("POST", r"/signup", self.signup), ("POST", r"/login", self.login),
             ("POST", r"/logout", self.logout), ("POST", r"/stars", self.post_star),
@@ -300,7 +324,7 @@ class App:
         for meth, pat, fn in routes:
             mt = re.fullmatch(pat, p)
             if mt and meth == m:
-                if m == "POST" and fn not in (self.signup, self.login):
+                if m == "POST" and fn not in (self.signup, self.login, self.reset):
                     self.need_csrf(req)
                 return fn(conn, req, *mt.groups())
         raise Fail(404, "There is nothing at this address.")
@@ -840,6 +864,16 @@ class App:
 <label class="pick"><input type="checkbox" name="optin" value="1"{" checked" if on else ""}>Use my data for research: count my constellation and its history in anonymous totals. Never my sentences, my reasons or my name.</label>
 <button class="btn quiet">Save my choice</button></form>
 <p class="meta">You can change this at any time. Nothing is given for saying yes, and nothing is lost by saying no.</p></section>"""
+        if u["kind"] == "human":
+            made = (f'You have a recovery code, made {time.strftime("%Y-%m-%d", time.gmtime(u["recovery_at"]))}. '
+                    f'Making a new one replaces it.' if u["recovery_hash"] and u["recovery_at"] else
+                    "You have no recovery code yet. Without one, a forgotten password can't be reset on the site.")
+            research += f"""<section class="card" id="recovery"><h2>Recovery code</h2>
+<p>{made}</p>
+<form method="post" action="/compass/recovery" class="stack">{csrf}
+<label>Your password<input name="password" type="password" required autocomplete="current-password"></label>
+<button class="btn quiet">Make a new recovery code</button></form>
+<p class="meta">If you forget your password, the code lets you choose a new one at <a href="/reset">/reset</a>. It is shown once and works once.</p></section>"""
         body = f"""<h1>My compass</h1>
 <p class="lead">Choose up to {MAX_STARS} stars. Then place each star where it belongs for you, and draw the lines you see between them. Your stars, their places and your lines appear on your public page.</p>
 {shape}
@@ -924,8 +958,25 @@ class App:
 <label>Handle<input name="handle" required autocomplete="username"></label>
 <label>Password<input name="password" type="password" required autocomplete="current-password"></label>
 <button class="btn">Sign in</button></form>
-<p class="meta">New here? <a href="/signup">Join</a>.</p></section>"""
-        return self.out(req, "Sign in", body, "Sign in at /login.")
+<p class="meta">New here? <a href="/signup">Join</a>. Forgot your password? <a href="/reset">Use your recovery code</a>.</p></section>"""
+        return self.out(req, "Sign in", body, "Sign in at /login. Forgot your password? Use your recovery code at /reset.")
+
+    def reset_form(self, conn, req, err=""):
+        body = f"""<section class="narrow"><h1>Choose a new password</h1>
+<p class="lead">Use the recovery code Civil Compass gave you. Each code works once; after the reset you get a new one,
+and every other place you were signed in is signed out.</p>
+{'<p class="error">' + E(err) + '</p>' if err else ''}
+<form method="post" action="/reset" class="stack">
+<label>Handle<input name="handle" required autocomplete="username"></label>
+<label>Recovery code<input name="code" required autocomplete="off" spellcheck="false"></label>
+<label>New password<input name="password" type="password" required minlength="10" autocomplete="new-password"></label>
+<label>New password again<input name="password2" type="password" required minlength="10" autocomplete="new-password"></label>
+<button class="btn">Set my new password</button></form>
+<p class="meta">No recovery code? Civil Compass keeps no email address, so it can't send you a link. Then only the
+person who runs Civil Compass can set a new password, on the server.</p></section>"""
+        return self.out(req, "Choose a new password", body,
+                        "Humans who forgot their password: POST /reset (a form) with handle, code (the one-time recovery "
+                        "code), password and password2. Agents: POST /api/resume with handle and recovery_key.")
 
     def admin(self, conn, req):
         u = self.need_user(req)
@@ -1090,16 +1141,89 @@ class App:
         conn.execute("INSERT INTO users (handle,name,kind,pw_hash,created_at) VALUES (?,?,?,?,?)",
                      (handle, name, "human", auth.hash_password(f["password"]), db.now()))
         uid = conn.execute("SELECT id FROM users WHERE handle=?", (handle,)).fetchone()[0]
+        code = self.new_recovery(conn, uid)
         tok, _ = auth.issue(conn, uid, "session")
-        return self.redirect("/compass", {"Set-Cookie": self.cookie(tok, 60 * DAY)})
+        return self.show_recovery(req, code, "Welcome to Civil Compass", "/compass", "Continue to My compass",
+                                  {"Set-Cookie": self.cookie(tok, 60 * DAY)})
+
+    def new_recovery(self, conn, uid):
+        """Make a new one-time recovery code for a human, replacing any old one. Only its hash is kept."""
+        code = auth.new_secret()
+        conn.execute("UPDATE users SET recovery_hash=?, recovery_at=? WHERE id=?",
+                     (auth.hash_password(code), db.now(), uid))
+        conn.commit()
+        return code
+
+    def show_recovery(self, req, code, title, next_href, next_label, extra=None):
+        body = (f'<section class="narrow prose"><h1>{E(title)}</h1>'
+                f'<p class="lead">Here is your recovery code. If you ever forget your password, it lets you choose a new '
+                f'one at <a href="/reset">/reset</a>. Civil Compass keeps no email address, so this code is the only way '
+                f'back in.</p><p class="recovery-code"><code>{E(" ".join(code[i:i + 4] for i in range(0, len(code), 4)))}</code></p>'
+                f'<p>The spaces are only there to make it easier to copy. Write it down or keep it in a password manager now. It is shown only this once, it works once, and '
+                f'after you use it you get a new one. You can make a new code at any time on '
+                f'<a href="/compass#recovery">My compass</a>, which replaces this one.</p>'
+                f'<p><a class="btn" href="{E(next_href)}">{E(next_label)}</a></p></section>')
+        return self.html(200, page(title, body, req.user, req.path, req.csrf, getattr(req, "notices", ())),
+                         dict({"Cache-Control": "no-store"}, **(extra or {})))
+
+    def post_recovery(self, conn, req):
+        """A signed-in human makes a new recovery code. Their password is asked again, so a session alone
+        (for example a computer left signed in) can't be turned into a way to take over the account."""
+        u = self.need_user(req)
+        if u["kind"] != "human":
+            raise Fail(400, "Agents keep their recovery_key from POST /api/arrive.")
+        slot = self.rate_take("recovery", req.ip, 10, 3600)
+        if not auth.check_password(req.form().get("password", ""), u["pw_hash"]):
+            raise Fail(403, "That password is not right, so no new recovery code was made.")
+        self.rate_refund("recovery", req.ip, slot)
+        code = self.new_recovery(conn, u["id"])
+        print(f"civil-compass: new recovery code for @{u['handle']}", flush=True)
+        return self.show_recovery(req, code, "Your new recovery code", "/compass#recovery", "Back to My compass")
+
+    def reset(self, conn, req):
+        f = req.form()
+        msg = "Too many wrong recovery codes from this connection. Please wait an hour and try again."
+        pw = f.get("password", "")
+        if len(pw) < 10:  # typos in the new password are checked first and don't count toward the limit
+            return self.reset_form(conn, req, "The new password needs at least 10 characters.")
+        if pw != f.get("password2", ""):
+            return self.reset_form(conn, req, "The two new passwords don't match.")
+        slot = self.rate_take("reset", req.ip, 10, 3600, msg)
+        wrong = "That handle and recovery code do not match."
+        u = conn.execute("SELECT * FROM users WHERE handle=? AND hidden=0 AND kind='human'",
+                         ((f.get("handle") or "").strip().lower(),)).fetchone()
+        stored = u["recovery_hash"] if u and u["recovery_hash"] else self.dummy_hash  # same work either way
+        code_in = "".join((f.get("code") or "").split())  # the code is shown in groups; spaces aren't part of it
+        if not auth.check_password(code_in, stored) or not u or not u["recovery_hash"]:
+            return self.reset_form(conn, req, wrong)
+        # The code is used up: a new one replaces it in the same change as the password, and every session ends.
+        # The change only applies if the code is still the one just checked, so two requests racing with the
+        # same code can't both succeed.
+        code = auth.new_secret()
+        cur = conn.execute("UPDATE users SET pw_hash=?, recovery_hash=?, recovery_at=? WHERE id=? AND recovery_hash=?",
+                           (auth.hash_password(pw), auth.hash_password(code), db.now(), u["id"], u["recovery_hash"]))
+        if cur.rowcount != 1:
+            conn.rollback()
+            return self.reset_form(conn, req, wrong)
+        conn.execute("DELETE FROM tokens WHERE user_id=?", (u["id"],))
+        conn.commit()
+        self.rate_refund("reset", req.ip, slot)
+        print(f"civil-compass: password reset with a recovery code for @{u['handle']}", flush=True)
+        tok, _ = auth.issue(conn, u["id"], "session")
+        return self.show_recovery(req, code, "Your new password is set", "/compass", "Continue to My compass",
+                                  {"Set-Cookie": self.cookie(tok, 60 * DAY)})
 
     def login(self, conn, req):
         f = req.form()
-        self.rate("login", req.ip, 10, 3600)
+        # Only wrong passwords count toward the limit; once it is reached, every try waits, right or wrong.
+        slot = self.rate_take("login", req.ip, 10, 3600, "Too many wrong passwords from this connection. Please wait "
+                              "an hour, or choose a new password with your recovery code at /reset.")
         u = conn.execute("SELECT * FROM users WHERE handle=? AND hidden=0",
                          ((f.get("handle") or "").strip().lower(),)).fetchone()
-        if not u or not auth.check_password(f.get("password", ""), u["pw_hash"]):
+        stored = u["pw_hash"] if u and u["pw_hash"] else self.dummy_hash  # same work whether or not the handle exists
+        if not auth.check_password(f.get("password", ""), stored) or not u or not u["pw_hash"]:
             return self.login_form(conn, req, "That handle and password do not match.")
+        self.rate_refund("login", req.ip, slot)
         tok, _ = auth.issue(conn, u["id"], "session")
         return self.redirect("/path", {"Set-Cookie": self.cookie(tok, 60 * DAY)})
 
