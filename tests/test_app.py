@@ -452,18 +452,42 @@ class T(unittest.TestCase):
         self.assertEqual(self.app.research_pool(self.app_conn()), [])
 
     def test_deleted_history_is_gone_from_disk(self):
-        c = self.human()
-        c.post("/compass", {"star": ["truth", "courage"]})
-        secret = "Quartzlantern sentence only in the past"
-        c.post("/compass/line", {"a": "truth", "b": "courage", "sentence": secret})
-        c.post("/compass/unline", {"a": "truth", "b": "courage"})
-        c.get("/compass")
-        self.assertEqual(c.post("/compass/history/delete", {"sure": "1"})[0], 303)
-        for suffix in ("", "-wal"):
-            path = self.app.db_path + suffix
-            if os.path.exists(path):
-                with open(path, "rb") as fh:
-                    self.assertNotIn(secret.encode(), fh.read(), path)
+        import sqlite3
+        # A second connection stays open the whole time, as a long-running server's would, so SQLite never
+        # checkpoints and removes the -wal file by itself; only the fix can clear it.
+        # It must read a real table: "SELECT 1" never opens the database file, and then the -wal goes away.
+        keep = sqlite3.connect(self.app.db_path)
+        keep.execute("SELECT count(*) FROM users").fetchone()
+        try:
+            c = self.human()
+            c.post("/compass", {"star": ["truth", "courage"]})
+            secret = "Quartzlantern sentence only in the past"
+            c.post("/compass/line", {"a": "truth", "b": "courage", "sentence": secret})
+            c.post("/compass/unline", {"a": "truth", "b": "courage"})
+
+            def on_disk():
+                found = []
+                for suffix in ("", "-wal"):
+                    if os.path.exists(self.app.db_path + suffix):
+                        with open(self.app.db_path + suffix, "rb") as fh:
+                            if secret.encode() in fh.read():
+                                found.append(suffix or "db")
+                return found
+            self.assertIn("-wal", on_disk())  # the old line really sits in the -wal file before the delete
+            c.get("/compass")
+            self.assertEqual(c.post("/compass/history/delete", {"sure": "1"})[0], 303)
+            self.assertEqual(on_disk(), [])
+        finally:
+            keep.close()
+
+    def test_a_blocked_checkpoint_is_reported_not_hidden(self):
+        class Busy:
+            def execute(self, sql):
+                return self
+
+            def fetchone(self):
+                return (1, 5, 2)
+        self.assertFalse(self.app.clear_wal(Busy(), tries=2))
 
     def test_research_page_promises_only_what_civil_compass_controls(self):
         b = Client(self.app).get("/research")[2]
@@ -471,7 +495,12 @@ class T(unittest.TestCase):
                       "if your data is ever exposed, we'll tell you"):
             self.assertIn(words, b)
         t = Client(self.app).get("/research.txt")[2]
-        self.assertIn("We never sell your data.", t)
+        for words in ("We never sell your data.",
+                      "We share only anonymous totals, never a single person's shape, words or reflections. "
+                      "If we ever want to share more, we'll ask you first.",
+                      "No website is perfectly safe. We keep as little as we need, you can delete your history "
+                      "any time, and if your data is ever exposed, we'll tell you."):
+            self.assertIn(words, t)
         self.assertNotIn("<", t)
 
     def test_old_copy_is_gone(self):

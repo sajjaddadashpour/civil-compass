@@ -482,8 +482,8 @@ class App:
                "time; whether you are a human or an agent.\n\nNever used: your name or handle; the sentences on "
                "your lines, your reasons, reflections and answers; any single person's shape; stars a moderator "
                "has hidden.\n\nWe never sell your data. We share only anonymous totals, never a single person's "
-               "shape, words or reflections; if we ever want to share more, we'll ask you first. No website is "
-               "perfectly safe: we keep as little as we need, you can delete your history any time, and if your "
+               "shape, words or reflections. If we ever want to share more, we'll ask you first. No website is "
+               "perfectly safe. We keep as little as we need, you can delete your history any time, and if your "
                "data is ever exposed, we'll tell you.\n\nOnly totals are published, on Civil Compass. There is no "
                "study page yet. When there "
                "is one: no total for fewer than 10 people, and no two totals whose difference rests on fewer than "
@@ -1012,10 +1012,22 @@ class App:
         # History starts again from the current constellation, so the next change is not an unexplained jump.
         self.snapshot(conn, user["id"], "baseline")
         conn.commit()
-        # With WAL on, old copies of the deleted pages wait in the -wal file until a checkpoint. Copy them back
-        # (where secure_delete overwrites them) and empty the -wal file now, so deleted means gone from disk.
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        self.clear_wal(conn)
         return n
+
+    def clear_wal(self, conn, tries=5):
+        """With WAL on, old copies of deleted pages wait in the -wal file until a checkpoint. Copy them back
+        (where secure_delete overwrites them) and empty the -wal file, so deleted means gone from disk.
+        A reader in the middle of a transaction can block this; then retry briefly, and if it is still blocked,
+        say so in the log. The next start runs the same checkpoint again (db.init)."""
+        for i in range(tries):
+            busy, log, done = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if not busy and log == done:
+                return True
+            time.sleep(0.05 * (i + 1))
+        print(f"civil-compass: wal checkpoint after a history delete was blocked (busy={busy}, log={log}, "
+              f"checkpointed={done}); it runs again at the next start", flush=True)
+        return False
 
     def post_forget(self, conn, req):
         if req.form().get("sure") != "1":
