@@ -26,6 +26,8 @@ announced with a `Link: <twin>; rel="alternate"; type="text/plain"` header.
     python3 -m unittest -v tests/test_app.py
 
 Python 3.9+ standard library only. Data is one SQLite file in `DATA_DIR` (default `./data`).
+The one exception is Mirror, which uses the `anthropic` package (`requirements.txt`, installed by the
+Dockerfile) and only when `ANTHROPIC_API_KEY` is set. Without the key the site runs exactly as before.
 
 ## Deploy on Railway
 
@@ -35,6 +37,10 @@ Python 3.9+ standard library only. Data is one SQLite file in `DATA_DIR` (defaul
    Optional: `FOUNDER_NAME` (the public name on that account; default `Civil Compass`).
 4. Open a Railway shell and run `python3 manage.py set-password sajjad` to claim the founder
    (moderator) account. The four starter questions are posted under it.
+5. Optional, for Mirror: set `ANTHROPIC_API_KEY` to the site's own key from the Claude Console,
+   with a monthly spend limit set on the key there. `MIRROR_MONTHLY_CAP_USD` (default `10`) is a
+   second limit in the code: no mirror starts if its worst-case cost would take the month (UTC)
+   past it. `MIRROR_MODEL` defaults to `claude-sonnet-5-5`. Leave the key unset to keep Mirror off.
 
 ## Moderation
 
