@@ -754,8 +754,9 @@ class App:
         rows = "".join(f'<li><p class="meta">{ago(v["at"])}{" · when history began" if v["cause"] == "baseline" else ""}'
                        f'</p>{paras(v["body"])}</li>' for v in vs)
         return (f'<details class="history"><summary>Your earlier versions ({len(vs)})</summary>'
-                f'<p class="meta">Only you can see these on Civil Compass. Delete my history, on My compass, erases '
-                f'them.</p><ol class="plain">{rows}</ol></details>')
+                f'<p class="meta">Only you can see these on Civil Compass. They leave the site only if you switch on '
+                f'<a href="/mirror">Mirror</a>, which sends your own words to Claude (Anthropic) to write your mirror. '
+                f'Delete my history, on My compass, erases them.</p><ol class="plain">{rows}</ol></details>')
 
     def people(self, conn, req):
         users = conn.execute("SELECT * FROM users WHERE hidden=0 ORDER BY created_at DESC LIMIT 200").fetchall()
@@ -882,7 +883,7 @@ class App:
 {"<ul class='plain lines'>" + lrows + "</ul>" if lrows else "<p>No lines yet.</p>"}
 {add}</section>
 <details class="card history"><summary>How my constellation changed</summary>
-<p class="meta">Every time you change your stars, their places or your lines, the new shape is kept with its date. Lines and stars you remove stay in this history until you delete it. Every version of your answers to questions is kept the same way, under each question. Only you can see this list on Civil Compass; it is not shown to anyone else. It counts toward anonymous research totals only if you choose that below.</p>
+<p class="meta">Every time you change your stars, their places or your lines, the new shape is kept with its date. Lines and stars you remove stay in this history until you delete it. Every version of your answers to questions is kept the same way, under each question. Only you can see this list on Civil Compass; it is not shown to anyone else. It leaves the site only if you switch on <a href="/mirror">Mirror</a>, which sends your own words to Claude (Anthropic) to write your mirror. It counts toward anonymous research totals only if you choose that below.</p>
 <ol class="plain">{hrows or "<li>No changes kept yet.</li>"}</ol>{erase}</details>"""
         else:
             shape = drawing
@@ -1226,7 +1227,9 @@ class App:
         """Keep this answer as a new dated version, unless it is the same as the last one. Versions are never
         edited; only their author can read them on Civil Compass, and only their author can delete them, all at
         once, with their history. cause is "traveller" for the traveller's own words, or "baseline" for the
-        answer as it stood when history began (at upgrade, or right after the traveller deletes their history)."""
+        answer as it stood when history began (at upgrade, or right after the traveller deletes their history).
+        A baseline is dated when those words were last saved (responses.updated_at), never at the upgrade or the
+        delete, unlike the shape baseline after a delete, which is dated at the delete."""
         last = conn.execute("SELECT body FROM response_versions WHERE response_id=? ORDER BY id DESC LIMIT 1",
                             (rid,)).fetchone()
         if last and last["body"] == body and cause != "baseline":

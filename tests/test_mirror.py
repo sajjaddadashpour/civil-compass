@@ -289,6 +289,10 @@ class M(unittest.TestCase):
         picks = {"star": list(WHYS), **{f"why_{k}": v for k, v in WHYS.items()}, "bio": ""}
         self.assertEqual(c.post("/compass", picks)[0], 303)
         self.assertIn("Mirror is off", c.get("/compass")[2])
+        self.assertIn("sends your own words to Claude (Anthropic)", c.get("/compass")[2])
+        c.post("/q/1/respond", {"body": "first " + "f" * 90})
+        c.post("/q/1/respond", {"body": "second " + "s" * 90})
+        self.assertIn("sends your own words to Claude (Anthropic)", c.get("/q/1")[2])
         s, _, b = c.get("/mirror")
         self.assertIn("Switch Mirror on", b)
         self.assertEqual(c.post("/mirror/on", {"on": "1"})[0], 303)
