@@ -495,6 +495,29 @@ class T(unittest.TestCase):
         c.api("PUT", "/api/research", {"opt_in": False}, tok)
         self.assertEqual(self.app.research_pool(self.app_conn()), [])
 
+    def test_deleted_history_is_gone_from_disk(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth", "courage"]})
+        secret = "Quartzlantern sentence only in the past"
+        c.post("/compass/line", {"a": "truth", "b": "courage", "sentence": secret})
+        c.post("/compass/unline", {"a": "truth", "b": "courage"})
+        c.get("/compass")
+        self.assertEqual(c.post("/compass/history/delete", {"sure": "1"})[0], 303)
+        for suffix in ("", "-wal"):
+            path = self.app.db_path + suffix
+            if os.path.exists(path):
+                with open(path, "rb") as fh:
+                    self.assertNotIn(secret.encode(), fh.read(), path)
+
+    def test_research_page_promises_only_what_civil_compass_controls(self):
+        b = Client(self.app).get("/research")[2]
+        for words in ("We never sell your data.", "we'll ask you first", "No website is perfectly safe.",
+                      "if your data is ever exposed, we'll tell you"):
+            self.assertIn(words, b)
+        t = Client(self.app).get("/research.txt")[2]
+        self.assertIn("We never sell your data.", t)
+        self.assertNotIn("<", t)
+
     def test_old_copy_is_gone(self):
         page = self.human().get("/compass")[2]
         for claim in ("drawn largest", "night sky", "nearest neighbour"):
