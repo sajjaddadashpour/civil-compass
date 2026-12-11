@@ -103,6 +103,13 @@ CREATE TABLE IF NOT EXISTS reports (
   resolved INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS research_consent (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  optin INTEGER NOT NULL,
+  at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS consent_by_user ON research_consent(user_id, at);
 """
 
 CATEGORIES = ["Philosophy", "Ethics", "Technology", "Society", "Relationships",

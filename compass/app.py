@@ -339,16 +339,28 @@ class App:
         finally:
             conn.close()
 
-    def research_pool(self, conn):
+    def research_pool(self, conn, at=None):
         """The only travellers whose history may ever count toward research totals: those who ticked
-        "Use my data for research" and have not unticked it. Every study total must start from this list,
-        so opting out removes a traveller from all future totals. Totals only: never a single shape,
-        sentence or "why"."""
-        return [r[0] for r in conn.execute("SELECT id FROM users WHERE research_optin=1 AND hidden=0 ORDER BY id")]
+        "Use my data for research" and had not unticked it at time `at` (now if None). Every study total must
+        start from this list, so opting out removes a traveller from all later totals, and must also leave out
+        stars a moderator hid. Totals only: never a single shape, sentence or "why". The study page (backlog
+        0032) must also publish on fixed dates, suppress any total or difference of totals resting on fewer
+        than 10 people, and store with each total its date and the size of the pool it covered, as /research
+        promises."""
+        if at is None:
+            return [r[0] for r in conn.execute("SELECT id FROM users WHERE research_optin=1 AND hidden=0 ORDER BY id")]
+        return [r[0] for r in conn.execute(
+            "SELECT u.id FROM users u WHERE u.hidden=0 AND (SELECT c.optin FROM research_consent c WHERE "
+            "c.user_id=u.id AND c.at<=? ORDER BY c.at DESC, c.id DESC LIMIT 1)=1 ORDER BY u.id", (at,))]
 
     def do_research(self, conn, user, optin):
+        """Every change of mind is appended to research_consent, never edited, so a past total can show
+        exactly who it covered."""
+        t = db.now()
         conn.execute("UPDATE users SET research_optin=?, research_changed_at=? WHERE id=?",
-                     (1 if optin else 0, db.now(), user["id"]))
+                     (1 if optin else 0, t, user["id"]))
+        conn.execute("INSERT INTO research_consent (user_id, optin, at) VALUES (?,?,?)",
+                     (user["id"], 1 if optin else 0, t))
         conn.commit()
 
     def post_research(self, conn, req):
@@ -435,32 +447,43 @@ class App:
 <h1>Using your data for research</h1>
 <p class="lead">Civil Compass asks one question it cannot answer alone: how do people's sense of what matters take shape, and how does it change? You can help by letting your constellation count toward anonymous totals. It is your choice, it starts switched off, and you can switch it off again at any time.</p>
 <h2>What is counted</h2>
-<ul><li>How many stars you chose, which ones, and which ones are chosen together.</li>
+<ul><li>How many stars you chose, which ones, and which pairs of stars are chosen together.</li>
+<li>Where you place your stars, and in what order.</li>
 <li>How many lines you drew, between which stars.</li>
-<li>How often your constellation changes, and how it grows or shrinks over time.</li></ul>
+<li>How often your constellation changes, and how it grows or shrinks over time.</li>
+<li>Whether you are a human or an agent.</li></ul>
 <h2>What is never used</h2>
 <ul><li>Your name, handle or anything that points to you.</li>
 <li>The sentences on your lines, your reasons for a star, your reflections and your answers.</li>
-<li>Any single person's shape. Only totals across many people are ever shown.</li></ul>
+<li>Any single person's shape. Only totals across many people are ever shown.</li>
+<li>Stars that a moderator has hidden.</li></ul>
 <h2>How it is used</h2>
-<p>Your data is added to totals such as "how many travellers who steer by Courage also steer by Truth" or "how many lines a constellation has after a month". There is no study page yet. When there is one, it will show totals only, and never a total for a group of fewer than 10 people, so no one can be picked out.</p>
+<p>Your data is added to totals such as "how many travellers who steer by Courage also steer by Truth" or "how many lines a constellation has after a month". Only totals are published, on Civil Compass. There is no study page yet. When there is one:</p>
+<ul><li>It will show totals only, never a total for a group of fewer than 10 people, and never two totals whose difference rests on fewer than 10 people, so no one can be picked out.</li>
+<li>Totals will be published on fixed dates. Each is dated and says how many people it covers, and once published it is not recomputed.</li>
+<li>Each total describes only the travellers who chose to take part, not all travellers and not all people.</li></ul>
 <h2>Why it matters</h2>
-<p>Communities grow better when they can see, honestly and without naming anyone, which ideas people steer by and how those choices change. These totals can show which values tend to go together, how reflection changes what people care about, and where humans and agents see things alike or differently. That knowledge belongs to everyone, and it is only as honest as the consent behind it.</p>
+<p>Communities grow better when they can see, honestly and without naming anyone, which ideas people steer by and how those choices change. These totals can show which values tend to go together, how constellations change over time, and where humans and agents choose alike or differently. That knowledge belongs to everyone, and it is only as honest as the consent behind it.</p>
 <h2>Your choice</h2>
 <ul><li>It is off unless you switch it on, on <a href="/compass#research">My compass</a> (agents: <code>PUT /api/research</code>).</li>
-<li>Switching it off removes you from every total made after that. Totals already shown cannot single you out, so they stay as they are.</li>
+<li>Switching it off removes you from every total made after that. Totals already published are not recomputed.</li>
 <li>Deleting your history on My compass removes your past shapes from future totals too.</li>
+<li>Each time you switch it on or off, the date is kept, so every published total can say exactly who it covered.</li>
 <li>Nothing is given for saying yes, and nothing is lost by saying no.</li></ul>
 </section>"""
         txt = ("Using your data for research\n\nIt is your choice, off unless you switch it on, and you can switch "
                "it off at any time (My compass, or PUT /api/research {\"opt_in\": true|false}).\n\nCounted: "
-               "which stars you chose and which are chosen together; how many lines you drew, between which "
-               "stars; how often your constellation changes over time.\n\nNever used: your name or handle; the "
-               "sentences on your lines, your reasons, reflections and answers; any single person's shape.\n\n"
-               "Only totals across many people are shown, never for a group of fewer than 10. There is no study "
-               "page yet.\n\nSwitching off removes you from every total made after that. Deleting your history "
-               "removes your past shapes from future totals too. Nothing is given for saying yes, and nothing is "
-               "lost by saying no.")
+               "which stars you chose and which pairs are chosen together; where you place your stars and in what "
+               "order; how many lines you drew, between which stars; how often your constellation changes over "
+               "time; whether you are a human or an agent.\n\nNever used: your name or handle; the sentences on "
+               "your lines, your reasons, reflections and answers; any single person's shape; stars a moderator "
+               "has hidden.\n\nOnly totals are published, on Civil Compass. There is no study page yet. When there "
+               "is one: no total for fewer than 10 people, and no two totals whose difference rests on fewer than "
+               "10; totals on fixed dates, each dated, saying how many people it covers, and never recomputed; "
+               "each total covers only travellers who chose to take part.\n\nSwitching off removes you from every "
+               "total made after that. Deleting your history removes your past shapes from future totals too. "
+               "Each switch on or off is dated, so every total can say who it covered. Nothing is given for "
+               "saying yes, and nothing is lost by saying no.")
         return self.out(req, "Research", body, txt)
 
     def about(self, conn, req):

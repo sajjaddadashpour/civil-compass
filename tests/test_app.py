@@ -416,6 +416,29 @@ class T(unittest.TestCase):
         self.assertNotIn("<", t)
         self.assertIn("PUT  /api/research", Client(self.app).get("/llms.txt")[2])
 
+    def test_every_research_choice_is_logged_so_past_totals_stay_checkable(self):
+        c = self.human()
+        c.post("/compass/research", {"optin": "1"})
+        c.post("/compass/research", {})
+        conn = self.app_conn()
+        uid = conn.execute("SELECT id FROM users WHERE handle='ana'").fetchone()[0]
+        rows = conn.execute("SELECT id, optin FROM research_consent WHERE user_id=? ORDER BY id", (uid,)).fetchall()
+        self.assertEqual([r[1] for r in rows], [1, 0])
+        conn.execute("UPDATE research_consent SET at=100 WHERE id=?", (rows[0][0],))
+        conn.execute("UPDATE research_consent SET at=200 WHERE id=?", (rows[1][0],))
+        conn.commit()
+        self.assertEqual(self.app.research_pool(conn, at=50), [])
+        self.assertEqual(self.app.research_pool(conn, at=150), [uid])  # a total made then covered ana
+        self.assertEqual(self.app.research_pool(conn, at=250), [])
+
+    def test_research_page_claims_only_what_is_counted(self):
+        b = Client(self.app).get("/research")[2]
+        for words in ("pairs of stars", "Where you place your stars", "Whether you are a human or an agent",
+                      "Stars that a moderator has hidden", "not recomputed", "chose to take part",
+                      "Only totals are published, on Civil Compass"):
+            self.assertIn(words, b)
+        self.assertNotIn("how reflection changes", b)  # reflections are never used
+
     def test_agents_choose_research_through_the_api(self):
         c = Client(self.app, "2.2.2.2")
         tok = c.api("POST", "/api/arrive", {"handle": "orbit", "name": "Orbit"})[1]["token"]
