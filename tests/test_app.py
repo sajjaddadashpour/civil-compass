@@ -646,32 +646,76 @@ class T(unittest.TestCase):
 
     def test_the_database_allows_only_a_redaction_and_only_once(self):
         import sqlite3
+        from compass.render import notice_date
         owner = self.owner()
         nid = self.post_leaky_notice(owner)
-        con = sqlite3.connect(self.app.db_path)
-        for sql in ("UPDATE notices SET body='Removed on 01 Jan 2027, 00:00 UTC because it contained personal data.'",  # no who/when
-                    "UPDATE notices SET redacted_at=1, redacted_by=1, "
-                    "body='Removed on anything at all because it contained personal data.'",
-                    "UPDATE notices SET body='quietly changed', redacted_at=1, redacted_by=1",
-                    "UPDATE notices SET title='A new title', redacted_at=1, redacted_by=1, "
-                    "body='Removed on 01 Jan 2027, 00:00 UTC because it contained personal data.'",
-                    "UPDATE notices SET created_at=1, redacted_at=1, redacted_by=1, "
-                    "body='Removed on 01 Jan 2027, 00:00 UTC because it contained personal data.'"):
+        plain = self.human()  # a traveller who is not a moderator
+        con = sqlite3.connect(self.app.db_path)  # a raw connection: none of the app's settings
+        created = con.execute("SELECT created_at FROM notices WHERE id=?", (nid,)).fetchone()[0]
+        me = con.execute("SELECT id FROM users WHERE handle='sajjad'").fetchone()[0]
+        nobody = con.execute("SELECT id FROM users WHERE is_admin=0").fetchone()[0]
+        at = created + 3600
+
+        def body(t):
+            return f"Removed on {notice_date(t)} because it contained personal data."
+        for sql, args in (
+                ("UPDATE notices SET body=?", (body(at),)),  # no who/when
+                ("UPDATE notices SET body='Removed on anything at all because it contained personal data.', "
+                 "redacted_at=?, redacted_by=?", (at, me)),
+                ("UPDATE notices SET body='quietly changed', redacted_at=?, redacted_by=?", (at, me)),
+                ("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(at + 86400), at, me)),  # date isn't when
+                ("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(created - 60), created - 60, me)),  # before posting
+                ("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(at), at, nobody)),  # not a moderator
+                ("UPDATE notices SET title='A new title', body=?, redacted_at=?, redacted_by=?", (body(at), at, me)),
+                ("UPDATE notices SET created_at=1, body=?, redacted_at=?, redacted_by=?", (body(at), at, me)),
+                # values strftime can't read must not make the check NULL and let free text through
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", (10 ** 18, me)),
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", (253402300800, me)),
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", (9223372036854775807, me)),
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", ("x", me)),
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", ("2026-12-11", me)),
+                ("UPDATE notices SET body='free text', redacted_at=?, redacted_by=?", (float("inf"), me)),
+                ("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(at), at + 0.5, me))):
             with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be edited"):
-                con.execute(sql)
-        con.execute("UPDATE notices SET redacted_at=1, redacted_by=1, "
-                    "body='Removed on 01 Jan 2027, 00:00 UTC because it contained personal data.' WHERE id=?", (nid,))
+                con.execute(sql, args)
+        con.execute("UPDATE notices SET body=?, redacted_at=?, redacted_by=? WHERE id=?", (body(at), at, me, nid))
         con.commit()
         with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be edited"):
-            con.execute("UPDATE notices SET redacted_at=2, redacted_by=1, "
-                        "body='Removed on 02 Jan 2027, 00:00 UTC because it contained personal data.'")
+            con.execute("UPDATE notices SET body=?, redacted_at=?, redacted_by=?", (body(at + 60), at + 60, me))
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be replaced"):  # even without recursive_triggers
+            con.execute("INSERT OR REPLACE INTO notices (id, title, body, author_id, created_at) "
+                        "VALUES (?, 'Swapped in', 'A different body entirely', ?, ?)", (nid, me, created))
         con.close()
         from compass import db as cdb
         con = cdb.connect(self.app.db_path)  # the app's own connection settings
-        with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be removed"):
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be replaced"):
             con.execute("INSERT OR REPLACE INTO notices (id, title, body, author_id, created_at) "
-                        "VALUES (?, 'Swapped in', 'A different body entirely', 1, 1)", (nid,))
+                        "VALUES (?, 'Swapped in', 'A different body entirely', ?, ?)", (nid, me, created))
         con.close()
+
+    def test_notice_dates_use_english_months_whatever_the_locale(self):
+        from unittest import mock
+        from compass.render import notice_date
+        self.assertEqual(notice_date(0), "01 Jan 1970, 00:00 UTC")
+        self.assertEqual(notice_date(253402300799), "31 Dec 9999, 23:59 UTC")
+        # time.strftime follows the locale (%b); notice_date must not use it at all
+        with mock.patch("time.strftime", side_effect=AssertionError("locale-dependent")):
+            self.assertEqual(notice_date(1781222400), "12 Jun 2026, 00:00 UTC")
+
+    def test_the_notice_triggers_are_swapped_in_one_transaction(self):
+        import sqlite3
+        from unittest import mock
+        from compass import db as cdb
+        with mock.patch.object(cdb, "NOTICE_REPLACE_TRIGGER", "CREATE TRIGGER broken"):
+            with self.assertRaises(sqlite3.Error):
+                cdb.init(self.app.db_path)
+        names = {r[0] for r in sqlite3.connect(self.app.db_path).execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='notices'")}
+        self.assertEqual(names, {"notices_no_delete", "notices_only_redaction", "notices_no_replace"})
+
+    def test_blanking_a_notice_id_too_large_for_the_database_is_not_found(self):
+        owner = self.owner()
+        self.assertEqual(owner.post("/notices/" + "9" * 30 + "/redact", {"sure": "1"})[0], 404)
 
     def test_a_notice_title_is_kept_on_one_line(self):
         c = self.human()
@@ -697,6 +741,24 @@ class T(unittest.TestCase):
         names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
         self.assertIn("notices_only_redaction", names)
         self.assertNotIn("notices_no_edit", names)
+
+    def test_a_database_from_before_hardening_and_model_disclosure_gets_both(self):
+        import sqlite3
+        from compass.app import App
+        con = sqlite3.connect(self.app.db_path)
+        con.executescript("DROP TRIGGER notices_no_replace; DROP TRIGGER notices_only_redaction; "
+                          "CREATE TRIGGER notices_only_redaction BEFORE UPDATE ON notices WHEN 0 "
+                          "BEGIN SELECT RAISE(ABORT, 'old rule'); END; "
+                          "ALTER TABLE users DROP COLUMN model_family; ALTER TABLE users DROP COLUMN model_name; "
+                          "ALTER TABLE users DROP COLUMN model_setup;")
+        con.close()
+        App(self.app.db_path, founder="sajjad")
+        con = sqlite3.connect(self.app.db_path)
+        self.assertTrue({"model_family", "model_name", "model_setup"} <= {r[1] for r in con.execute("PRAGMA table_info(users)")})
+        names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='notices'")}
+        self.assertEqual(names, {"notices_no_delete", "notices_only_redaction", "notices_no_replace"})
+        self.assertNotIn("old rule", con.execute("SELECT sql FROM sqlite_master WHERE name='notices_only_redaction'").fetchone()[0])
+        con.close()
 
     def test_only_moderators_post_notices_and_they_confirm_it_is_permanent(self):
         c = self.human()
