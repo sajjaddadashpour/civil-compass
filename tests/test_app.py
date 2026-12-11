@@ -489,6 +489,113 @@ class T(unittest.TestCase):
                 return (1, 5, 2)
         self.assertFalse(self.app.clear_wal(Busy(), tries=2))
 
+    def make_admin(self, c, handle="ana"):
+        import sqlite3
+        con = sqlite3.connect(self.app.db_path)
+        con.execute("UPDATE users SET is_admin=1 WHERE handle=?", (handle,))
+        con.commit()
+        con.close()
+        c.get("/notices")
+
+    def test_a_notice_shows_on_every_page_and_stays_on_the_notices_page(self):
+        self.assertIn("There are no notices yet.", Client(self.app).get("/notices")[2])
+        self.assertNotIn("notice-bar", Client(self.app).get("/")[2])
+        c = self.human()
+        self.make_admin(c)
+        s, h, _ = c.post("/notices", {"title": "A copy of the database was exposed",
+                                      "body": "On 10 Dec a backup was readable for two hours. Change your password.",
+                                      "happened": "10 Dec 2026, 14:00 to 16:00 UTC", "sure": "1"})
+        self.assertEqual((s, h["Location"]), (303, "/notices"))
+        for path in ("/", "/sky", "/research", "/questions", "/no-such-page"):
+            b = Client(self.app).get(path)[2]
+            self.assertIn('class="notice-bar"', b, path)
+            self.assertIn("A copy of the database was exposed", b, path)
+        self.assertTrue(Client(self.app).get("/about.txt")[2].startswith("Notice, "))
+        page = Client(self.app).get("/notices")[2]
+        self.assertIn("backup was readable", page)
+        self.assertIn("by @ana, a moderator", page)
+        self.assertIn("When it happened: 10 Dec 2026, 14:00 to 16:00 UTC", page)
+        self.assertRegex(page, r"Posted \d\d \w{3} \d{4}, \d\d:\d\d UTC")
+        self.assertIn("backup was readable", Client(self.app).get("/notices.txt")[2])
+        s, d = Client(self.app).api("GET", "/api/notices")
+        self.assertEqual(d["notices"][0]["title"], "A copy of the database was exposed")
+        s, d = Client(self.app).api("POST", "/api/arrive", {"handle": "orbit", "name": "Orbit"})
+        s, me = Client(self.app).api("GET", "/api/me", token=d["token"])
+        self.assertEqual(me["notices"][0]["url"], f"/notices#n{me['notices'][0]['id']}")
+
+    def test_a_notice_leaves_the_banner_after_30_days_but_never_the_notices_page(self):
+        import sqlite3
+        c = self.human()
+        self.make_admin(c)
+        c.post("/notices", {"title": "An old notice title", "body": "This happened a long time ago, sorry.",
+                            "sure": "1"})
+        con = sqlite3.connect(self.app.db_path)
+        con.execute("DROP TRIGGER notices_no_edit")  # only to age the notice for this test
+        con.execute("UPDATE notices SET created_at=created_at-31*86400")
+        con.commit()
+        con.close()
+        self.assertNotIn("notice-bar", Client(self.app).get("/")[2])
+        self.assertIn("An old notice title", Client(self.app).get("/notices")[2])
+        s, d = Client(self.app).api("POST", "/api/arrive", {"handle": "orbit", "name": "Orbit"})
+        self.assertEqual(Client(self.app).api("GET", "/api/me", token=d["token"])[1]["notices"], [])
+
+    def test_a_later_notice_never_pushes_an_earlier_one_off_the_pages(self):
+        import sqlite3
+        c = self.human()
+        self.make_admin(c)
+        c.post("/notices", {"title": "Your data was exposed", "body": "What happened and what to do about it.",
+                            "sure": "1"})
+        con = sqlite3.connect(self.app.db_path)
+        con.execute("DROP TRIGGER notices_no_edit")  # only to age the first notice by a week for this test
+        con.execute("UPDATE notices SET created_at=created_at-7*86400")
+        con.commit()
+        con.close()
+        c.post("/notices", {"title": "A routine notice later", "body": "Something ordinary that happened later.",
+                            "sure": "1"})
+        b = Client(self.app).get("/sky")[2]
+        self.assertIn("Your data was exposed", b)
+        self.assertIn("A routine notice later", b)
+        self.assertLess(b.index("A routine notice later"), b.index("Your data was exposed"))  # newest first
+        t = Client(self.app).get("/sky.txt")[2]
+        self.assertIn("Your data was exposed", t.split("# ")[0])
+        s, d = Client(self.app).api("POST", "/api/arrive", {"handle": "orbit", "name": "Orbit"})
+        me = Client(self.app).api("GET", "/api/me", token=d["token"])[1]
+        self.assertEqual([n["title"] for n in me["notices"]], ["A routine notice later", "Your data was exposed"])
+
+    def test_the_database_refuses_to_edit_or_remove_a_notice(self):
+        import sqlite3
+        c = self.human()
+        self.make_admin(c)
+        c.post("/notices", {"title": "A notice to keep", "body": "This must stay exactly as it was posted.",
+                            "sure": "1"})
+        con = sqlite3.connect(self.app.db_path)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be edited"):
+            con.execute("UPDATE notices SET body='quietly changed'")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "cannot be removed"):
+            con.execute("DELETE FROM notices")
+        con.close()
+        self.assertIn("This must stay exactly as it was posted.", Client(self.app).get("/notices")[2])
+
+    def test_only_moderators_post_notices_and_they_confirm_it_is_permanent(self):
+        c = self.human()
+        self.assertNotIn("Post a notice", c.get("/notices")[2])
+        self.assertEqual(c.post("/notices", {"title": "Not allowed here", "body": "x" * 30, "sure": "1"})[0], 403)
+        self.make_admin(c)
+        self.assertIn("Post a notice", c.get("/notices")[2])
+        self.assertEqual(c.post("/notices", {"title": "Missing the box", "body": "x" * 30})[0], 400)
+        self.assertEqual(c.post("/notices", {"title": "short", "body": "x" * 30, "sure": "1"})[0], 400)
+        self.assertEqual(Client(self.app).post("/notices", {"title": "No one signed in", "body": "x" * 30,
+                                                            "sure": "1"}, csrf=False)[0], 403)
+        import sqlite3
+        self.assertEqual(sqlite3.connect(self.app.db_path).execute("SELECT COUNT(*) FROM notices").fetchone()[0], 0)
+
+    def test_research_says_how_we_would_tell_you(self):
+        from compass.app import NOTICE_DAYS
+        self.assertEqual(NOTICE_DAYS, 30)  # the /research page says 30 days in words
+        self.assertIn("a dated notice will show at the top of every page of Civil Compass for 30 days",
+                      Client(self.app).get("/research")[2])
+        self.assertIn("/notices.txt", Client(self.app).get("/research.txt")[2])
+
     def test_research_page_promises_only_what_civil_compass_controls(self):
         import re
         promises = ("We never sell your data.",
