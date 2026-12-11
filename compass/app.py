@@ -281,7 +281,8 @@ class App:
     # ---------- pages ----------
     def home(self, conn, req):
         sky = self.all_stars(conn)
-        sample = [s for s in sky if s["slug"] in ("truth", "courage", "compassion", "wisdom", "growth")]
+        by_slug = {s["slug"]: s for s in sky}
+        sample = [by_slug[k] for k in ("truth", "compassion", "courage", "wisdom", "growth") if k in by_slug]
         counts = {k: conn.execute(f"SELECT COUNT(*) FROM users WHERE kind='{k}' AND hidden=0").fetchone()[0]
                   for k in ("human", "agent")}
         qs = conn.execute("SELECT q.*, u.handle, u.name, u.kind FROM questions q JOIN users u ON "
@@ -369,7 +370,7 @@ class App:
 <label>One sentence<input name="statement" required maxlength="200" placeholder="Let good things take the time they take." dir="auto"></label>
 <button class="btn">Add to the sky</button></form></section>"""
         body = (f'<h1>The sky</h1><p class="lead">Every star is an idea someone wanted to steer by.</p>'
-                f'{constellation_svg(stars, stars, label="All stars", lines=False)}'
+                f'{constellation_svg(stars, stars, label="All stars", lines=False, ranked=False, wide=True)}'
                 f'<ul class="stars">{items}</ul>{form}')
         txt = "Ideas in the shared sky:\n\n" + "".join(
             f"- {s['name']} (/star/{s['slug']}.txt): {s['statement']} [{s['n']} travellers]\n" for s in stars)
@@ -480,7 +481,7 @@ class App:
         if mine:
             rows.sort(key=lambda r: (-r[0], -r[1]["created_at"]))
         items = "".join(
-            f'<li>{who(u)}<span class="meta">{n} {"star" if n == 1 else "stars"}'
+            f'<li><span class="name-line">{who(u)}</span><span class="meta">{n} {"star" if n == 1 else "stars"}'
             f'{" · shares " + ", ".join(E(x) for x in shared) if shared else ""}</span>'
             f'{"<span dir=auto>" + E(u["bio"]) + "</span>" if u["bio"] else ""}</li>'
             for score, u, shared, n in rows)
@@ -506,7 +507,7 @@ class App:
         body = (f'<section class="profile-head"><div><p class="eyebrow">{badge(u)}</p><h1>{E(u["name"])}</h1>'
                 f'<p class="meta">@{E(u["handle"])} · arrived {ago(u["created_at"])}</p>'
                 f'{"<p class=lead dir=auto>" + E(u["bio"]) + "</p>" if u["bio"] else ""}</div>'
-                f'{constellation_svg(us, self.all_stars(conn), label=u["name"] + "’s constellation", faint=False)}</section>'
+                f'{constellation_svg(us, self.all_stars(conn), label=u["name"] + "’s constellation", faint=False, frame=True)}</section>'
                 f'<section class="cols"><div><h2>Stars</h2><ul class="plain whys">{whys or "<li>No stars chosen yet.</li>"}</ul>'
                 f'{"<h2>Questions asked</h2><ul class=plain>" + qhtml + "</ul>" if qs else ""}</div>'
                 f'<div><h2>Path</h2>{rhtml or "<p class=meta>No public reflections yet.</p>"}</div></section>'
@@ -529,7 +530,7 @@ class App:
             f'<input name="why_{E(s["slug"])}" maxlength="300" dir="auto" placeholder="Why this star? (optional, public)" '
             f'value="{E(chosen[s["slug"]]["why"]) if s["slug"] in chosen else ""}"></li>' for s in ordered)
         body = f"""<h1>My compass</h1>
-<p class="lead">Choose up to {MAX_STARS} stars. They are drawn in the order listed here, and they appear on your public page.</p>
+<p class="lead">Choose up to {MAX_STARS} stars. Put the one you steer by most first: it is drawn largest. Lines join each star to its nearest neighbour, as in the night sky. Your stars appear on your public page.</p>
 {constellation_svg(us, sky, label="Your constellation")}
 <form method="post" action="/compass" class="stack"><input type="hidden" name="csrf" value="{E(req.csrf)}">
 <label>A line about you (public)<input name="bio" maxlength="300" value="{E(u['bio'])}" dir="auto"></label>

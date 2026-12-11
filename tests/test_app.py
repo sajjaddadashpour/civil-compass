@@ -231,6 +231,40 @@ class T(unittest.TestCase):
             for j in range(i + 1, len(boxes)):
                 self.assertFalse(_hit(boxes[i], boxes[j], pad=0), (i, j))
 
+    def test_constellation_lines_never_cross(self):
+        from compass.render import _tree, constellation_svg, sky_layout
+        sky = [{"id": i, "slug": f"idea-{i}", "name": f"Idea {i}"} for i in range(14)]
+        pos, _ = sky_layout(sky)
+        pts = [pos[s["slug"]][:2] for s in sky]
+        edges = _tree(pts)
+        self.assertEqual(len(edges), len(pts) - 1)
+        self.assertEqual({j for _, j in edges} | {0}, set(range(len(pts))))
+
+        def cross(a, b, c, d):
+            o = lambda p, q, r: (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+            return o(a, b, c) * o(a, b, d) < 0 and o(c, d, a) * o(c, d, b) < 0
+        for i, (a, b) in enumerate(edges):
+            for c, d in edges[i + 1:]:
+                if len({a, b, c, d}) == 4:
+                    self.assertFalse(cross(pts[a], pts[b], pts[c], pts[d]))
+        svg = constellation_svg(sky[:3], sky)
+        self.assertIn('r="6.5"', svg)  # the lead star is drawn largest
+
+    def test_profile_constellation_is_framed(self):
+        from compass.render import constellation_svg
+        sky = [{"id": i, "slug": f"idea-{i}", "name": f"Idea {i}"} for i in range(9)]
+        svg = constellation_svg(sky[:2], sky, faint=False, frame=True)
+        vb = [float(x) for x in re.search(r'viewBox="([^"]+)"', svg).group(1).split()]
+        self.assertLess(vb[2], 600)
+        self.assertGreaterEqual(vb[2], 400)  # zoom is capped at 1.5x
+        self.assertAlmostEqual(vb[2] / vb[3], 600 / 340, places=2)
+
+    def test_people_badge_sits_beside_the_name(self):
+        self.human("ana")
+        b = Client(self.app).get("/people")[2]
+        self.assertIn('<span class="name-line"><a class="who" href="/@ana">', b)
+        self.assertIn('class="sky sky-wide"', Client(self.app).get("/sky")[2])
+
 
 if __name__ == "__main__":
     unittest.main()
