@@ -203,4 +203,6 @@ def init(path, founder_handle=None, founder_name="Civil Compass"):
             conn.execute("INSERT INTO questions (user_id,title,body,category,created_at) "
                          "VALUES (?,?,?,?,?)", (row["id"], title, body, cat, now()))
     conn.commit()
+    # Finish any checkpoint a busy reader blocked earlier (see App.clear_wal), so deleted data leaves disk.
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     conn.close()
