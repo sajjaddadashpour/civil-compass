@@ -248,7 +248,19 @@ class T(unittest.TestCase):
                 if len({a, b, c, d}) == 4:
                     self.assertFalse(cross(pts[a], pts[b], pts[c], pts[d]))
         svg = constellation_svg(sky[:3], sky)
-        self.assertIn('r="6.5"', svg)  # the lead star is drawn largest
+        # No star is drawn larger than another: the saved order is not a choice the traveller makes.
+        self.assertEqual(set(re.findall(r'r="([^"]+)" class="star"', svg)), {"4.5"})
+
+    def test_compass_copy_makes_no_claim_about_order_or_lines(self):
+        c = self.human()
+        c.post("/compass", {"star": ["truth", "courage", "wisdom"], "bio": ""})
+        for page in (c.get("/compass")[2], c.get("/@ana")[2], c.get("/")[2]):
+            self.assertEqual(set(re.findall(r'r="([^"]+)" class="star"', page)) - {"4.5"}, set())
+        b = c.get("/compass")[2]
+        self.assertIn("Lines simply join nearby stars", b)
+        self.assertIn("say nothing about how ideas relate", b)
+        self.assertNotIn("drawn largest", b)
+        self.assertNotIn("nearest neighbour", b)
 
     def test_profile_constellation_is_framed(self):
         from compass.render import constellation_svg

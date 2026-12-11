@@ -103,8 +103,8 @@ def sky_layout(sky, w=600, h=None):
 
 
 def _tree(points):
-    """Edges of the shortest tree joining the points (Prim). Such a tree never crosses itself, which is
-    how constellation figures are drawn: each star joined to its nearest neighbours."""
+    """Edges of the shortest tree joining the points (Prim). Such a tree never crosses itself. It only
+    joins nearby stars; since star places come from a hash of the slug, a line means nothing more."""
     if len(points) < 2:
         return []
     inside, edges = {0}, []
@@ -139,10 +139,11 @@ def _frame(boxes, w, h, pad=34, zoom=1.5):
 
 
 def constellation_svg(stars, sky=(), w=600, label="Constellation", lines=True, faint=True,
-                      ranked=True, frame=False, wide=False):
+                      frame=False, wide=False):
     """stars: the ordered stars to draw brightly (a constellation, or the whole sky).
     sky: every star, used for the shared layout and, if faint, drawn dimly behind.
-    ranked: the first star in the order is drawn largest (a traveller's lead star).
+    Every bright star is drawn the same size: the order a traveller's stars are saved in is not a
+    choice they make on the page, so the drawing must not suggest one star matters more.
     frame: zoom in on the bright stars (for a constellation shown without the faint sky).
     wide: the full sky page, drawn at a capped width so labels keep a steady reading size."""
     sky = list(sky) or list(stars)
@@ -165,9 +166,9 @@ def constellation_svg(stars, sky=(), w=600, label="Constellation", lines=True, f
         pts = [pos[s["slug"]][:2] for s in shown]
         d = " ".join(f"M{pts[i][0]},{pts[i][1]} L{pts[j][0]},{pts[j][1]}" for i, j in _tree(pts))
         parts.append(f'<path d="{d}" class="line"/>')
-    for i, s in enumerate(shown):
+    for s in shown:
         x, y, anchor = pos[s["slug"]]
-        r = 4.5 + (max(0.0, 2.0 - 0.5 * i) if ranked else 0.0)
+        r = 4.5
         dx = 10 if anchor == "start" else -10
         parts.append(
             f'<a href="/star/{E(s["slug"])}"><circle cx="{x}" cy="{y}" r="{r * 2:g}" class="halo"/>'

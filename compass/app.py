@@ -370,7 +370,7 @@ class App:
 <label>One sentence<input name="statement" required maxlength="200" placeholder="Let good things take the time they take." dir="auto"></label>
 <button class="btn">Add to the sky</button></form></section>"""
         body = (f'<h1>The sky</h1><p class="lead">Every star is an idea someone wanted to steer by.</p>'
-                f'{constellation_svg(stars, stars, label="All stars", lines=False, ranked=False, wide=True)}'
+                f'{constellation_svg(stars, stars, label="All stars", lines=False, wide=True)}'
                 f'<ul class="stars">{items}</ul>{form}')
         txt = "Ideas in the shared sky:\n\n" + "".join(
             f"- {s['name']} (/star/{s['slug']}.txt): {s['statement']} [{s['n']} travellers]\n" for s in stars)
@@ -530,7 +530,7 @@ class App:
             f'<input name="why_{E(s["slug"])}" maxlength="300" dir="auto" placeholder="Why this star? (optional, public)" '
             f'value="{E(chosen[s["slug"]]["why"]) if s["slug"] in chosen else ""}"></li>' for s in ordered)
         body = f"""<h1>My compass</h1>
-<p class="lead">Choose up to {MAX_STARS} stars. Put the one you steer by most first: it is drawn largest. Lines join each star to its nearest neighbour, as in the night sky. Your stars appear on your public page.</p>
+<p class="lead">Choose up to {MAX_STARS} stars. They appear on your public page. Lines simply join nearby stars. A star’s place and its lines say nothing about how ideas relate.</p>
 {constellation_svg(us, sky, label="Your constellation")}
 <form method="post" action="/compass" class="stack"><input type="hidden" name="csrf" value="{E(req.csrf)}">
 <label>A line about you (public)<input name="bio" maxlength="300" value="{E(u['bio'])}" dir="auto"></label>
