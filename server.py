@@ -7,11 +7,15 @@ Environment:
   FOUNDER_NAME   public name shown for that account (default: Civil Compass)
   SECURE_COOKIES set to 1 behind HTTPS (Railway)
   TRUST_PROXY    set to 1 behind Railway so rate limits use X-Real-IP (set by Railway's edge)
+  ANTHROPIC_API_KEY       turns Mirror on (see compass/mirror.py); unset, Mirror never calls anything
+  MIRROR_MONTHLY_CAP_USD  Mirror's own monthly spending limit, default 10
+  MIRROR_MODEL            default claude-sonnet-5-5
 """
 import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from compass import mirror
 from compass.accesslog import AccessLog, escape
 from compass.app import App
 
@@ -46,7 +50,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    do_GET = do_POST = do_PUT = _go
+    do_GET = do_POST = do_PUT = do_DELETE = _go
 
     # Access lines: stdout (info) for normal requests, stderr only for 5xx, bot probes summed up.
     # See compass/accesslog.py. Uncaught exceptions still print their traceback to stderr.
@@ -75,4 +79,8 @@ if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
     print(f"Civil Compass on http://0.0.0.0:{port}  (data: {DATA})", flush=True)
     LOG.start()
+    if mirror.start_worker(APP.db_path, APP.mirror):
+        print(f"Mirror on: {APP.mirror.model}, at most ${APP.mirror.cap_usd:g} a month", flush=True)
+    else:
+        print("Mirror off (it needs ANTHROPIC_API_KEY, a priced MIRROR_MODEL and a cap above 0)", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
