@@ -51,7 +51,12 @@ _PROBE = re.compile(
 
 
 def is_probe(path):
-    """True if this path (no query string) is one bots probe for and the site never serves."""
+    """True if this path (no query string) is one bots probe for and the site never serves.
+
+    Pages named by people (stars, travellers, questions) are never probes, so a missing star
+    called "Telescope" or "Debug" still prints its own 404."""
+    if (path or "").startswith(("/star/", "/@", "/q/")):
+        return False
     return bool(_PROBE.search(path or ""))
 
 
@@ -100,7 +105,7 @@ class AccessLog:
             with self.lock:
                 if not self.probes:
                     self.first, self.first_wall = self.clock(), self.wall()
-                if key not in self.probes and len(self.probes) >= MAX_KEYS:
+                if key not in self.probes and key != MALFORMED and len(self.probes) >= MAX_KEYS:
                     key = OTHER
                 self.probes[key] += 1
             self.flush()

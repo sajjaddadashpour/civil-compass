@@ -156,6 +156,20 @@ class AccessLogTest(unittest.TestCase):
         self.assertIn("1 for files this site never serves (answered 404) and 2 too malformed", line)
         self.assertNotIn("all answered 404", line)
 
+    def test_people_named_pages_are_never_probes(self):
+        for p in ["/star/telescope", "/star/debug", "/star/vendor", "/@solr", "/q/1.php", "/star/x.env"]:
+            self.assertFalse(is_probe(p), p)
+
+    def test_malformed_key_survives_the_cap(self):
+        log, out, err, _ = make_log()
+        for i in range(MAX_KEYS + 5):
+            log.request("GET", f"/x{i}.php", 404)
+        log.request(None, "", 400)
+        log.flush(force=True)
+        line = out.getvalue()
+        self.assertIn("1 too malformed", line)
+        self.assertNotIn("all answered 404", line)
+
     def test_501_is_info_but_other_5xx_are_errors(self):
         log, out, err, _ = make_log()
         log.request("CONNECT", "example.com:443", 501)
