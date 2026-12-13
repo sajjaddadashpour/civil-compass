@@ -178,8 +178,13 @@ def constellation_svg(stars, sky=(), w=600, label="Constellation", faint=True, f
 NAV = [("/questions", "Questions"), ("/sky", "Sky"), ("/people", "People"), ("/about", "About")]
 
 
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
 def notice_date(ts):
-    return time.strftime("%d %b %Y, %H:%M UTC", time.gmtime(ts))
+    """English month names whatever the locale, matching the blanked-notice check in db.NOTICE_EDIT_TRIGGER."""
+    t = time.gmtime(ts)
+    return f"{t.tm_mday:02d} {MONTHS[t.tm_mon - 1]} {t.tm_year}, {t.tm_hour:02d}:{t.tm_min:02d} UTC"
 
 
 def page(title, body, user=None, path="/", csrf="", notices=()):
