@@ -31,9 +31,31 @@ LOG = AccessLog()
 class Handler(BaseHTTPRequestHandler):
     server_version = "CivilCompass/1"
 
+    def _body_length(self):
+        """Content-Length as an int, or None if it is missing; raises ValueError if it is not one
+        plain non-negative number (letters, a sign, spaces inside, or two different values)."""
+        values = self.headers.get_all("Content-Length") or []
+        if not values:
+            return None
+        seen = {v.strip() for v in values}
+        if len(seen) != 1:
+            raise ValueError("conflicting Content-Length headers")
+        v = seen.pop()
+        if not v.isdigit() or not v.isascii() or len(v) > 18:
+            raise ValueError("Content-Length is not a plain number")
+        return int(v)
+
     def _go(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        # HEAD is answered exactly like GET, but without the body (RFC 9110, 9.3.2).
+        head = self.command == "HEAD"
+        try:
+            n = self._body_length() or 0
+        except ValueError:
+            self.close_connection = True
+            self.send_error(400, "Bad Content-Length")
+            return
         if n > MAX_BODY:
+            self.close_connection = True
             self.send_error(413, "Too large")
             return
         body = self.rfile.read(n) if n else b""
@@ -41,16 +63,16 @@ class Handler(BaseHTTPRequestHandler):
         if TRUST_PROXY and self.headers.get("X-Real-IP"):
             # Railway's edge overwrites X-Real-IP on every request, so clients cannot forge it.
             ip = self.headers["X-Real-IP"].strip()[:64]
-        status, headers, data = APP.handle(self.command, self.path, dict(self.headers), body, ip)
+        status, headers, data = APP.handle("GET" if head else self.command, self.path, dict(self.headers), body, ip)
         self.send_response(status)
         for k, v in headers.items():
             self.send_header(k, v)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        if self.command != "HEAD":
+        if not head:
             self.wfile.write(data)
 
-    do_GET = do_POST = do_PUT = do_DELETE = _go
+    do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = _go
 
     # Access lines: stdout (info) for normal requests, stderr only for 5xx, bot probes summed up.
     # See compass/accesslog.py. Uncaught exceptions still print their traceback to stderr.
@@ -69,10 +91,6 @@ class Handler(BaseHTTPRequestHandler):
             sys.stdout.flush()
         except Exception:
             pass
-
-    def do_HEAD(self):
-        self.command = "GET"
-        self._go()
 
 
 if __name__ == "__main__":
