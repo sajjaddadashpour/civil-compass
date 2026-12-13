@@ -100,6 +100,22 @@ BANNED = re.compile(r"\b(you should|you must|you need to|you ought|try to|i sugg
                     r"(adding|removing|changing)|better|worse|improv\w*|progress\w*|grow(th|ing|n)?|"
                     r"proud|impressive|great job|well done|admirabl\w*|healthy|unhealthy|mature|immature)\b", re.I)
 QUOTED = re.compile(r"[\"“”]([^\"“”]{2,}?)[\"“”]")
+# Other ways of quoting. Anything set off like this is treated as a quotation too, so it must also be the
+# traveller's own words. A single straight quote counts only where it is not an apostrophe inside a word.
+OTHER_QUOTES = [re.compile(r"‘((?:[^‘’]|(?<=\w)’(?=\w)){2,}?)’(?!\w)"),
+                re.compile(r"«([^«»]{2,}?)»"), re.compile(r"‹([^‹›]{2,}?)›"), re.compile(r"`([^`]{2,}?)`"),
+                re.compile(r"„([^„“”]{2,}?)[“”]"),
+                re.compile(r"(?<!\w)'((?:[^']|(?<=\w)'(?=\w)){2,}?)'(?!\w)")]
+
+
+def quotations(text):
+    """Every quoted span in the text, however it is quoted, and the text with those spans blanked."""
+    found = [m.group(1) for m in QUOTED.finditer(text)]
+    rest = QUOTED.sub(" ", text)
+    for rx in OTHER_QUOTES:
+        found += [m.group(1) for m in rx.finditer(rest)]
+        rest = rx.sub(" ", rest)
+    return found, rest
 
 
 class Config:
@@ -357,16 +373,18 @@ def check(text, quotes, corpus, star_names):
     if words < 60 or words > 350:
         return f"length {words} words"
     pieces = [_norm(c) for c in corpus]
-    found = [m.group(1) for m in QUOTED.finditer(text)]
+    found, rest = quotations(text)
     for q in list(quotes) + found:
         qn = _norm(q).strip(" .,;:!?")
         if not qn:
             continue
         if len(qn.split()) < MIN_QUOTE_WORDS:
             return "a quotation is too short to check"
-        if not any(qn in p for p in pieces):  # each quotation must sit inside one piece of their writing
+        # Each quotation must sit inside one piece of their writing, as whole words (not starting or ending
+        # in the middle of a word).
+        whole = re.compile(r"(?<!\w)" + re.escape(qn) + r"(?!\w)")
+        if not any(whole.search(p) for p in pieces):
             return "a quotation is not in their words"
-    rest = QUOTED.sub(" ", text)
     for name in sorted(star_names, key=len, reverse=True):
         rest = re.sub(re.escape(name), " ", rest, flags=re.I)
     m = BANNED.search(rest)
@@ -414,15 +432,33 @@ def _attempt(conn, cfg, system, messages):
     return out if isinstance(out, dict) else None, "ok" if isinstance(out, dict) else "unreadable"
 
 
-def _keep(conn, uid, kind, body, since):
-    t = db.now()
-    conn.execute("INSERT INTO mirrors (user_id,kind,body,period_start,period_end,created_at) VALUES (?,?,?,?,?,?)",
-                 (uid, kind, body, since, t, t))
+def _keep(conn, uid, epoch, kind, body, since):
+    """Store a mirror or pause note, but only if, at this moment, Mirror is still on, the traveller is not hidden
+    and nothing was deleted since the data was gathered (mirror_epoch unchanged). Deleting history, switching
+    Mirror off and deleting all mirrors each bump mirror_epoch in their own write transaction, and the check and
+    the insert here happen in one write transaction too, so either the deletion comes first and this mirror is
+    dropped, or it comes after and deletes this mirror with the rest. Returns True if stored."""
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        u = conn.execute("SELECT mirror_on, mirror_epoch, hidden FROM users WHERE id=?", (uid,)).fetchone()
+        if not u or not u["mirror_on"] or u["hidden"] or u["mirror_epoch"] != epoch:
+            conn.rollback()
+            return False
+        t = db.now()
+        conn.execute("INSERT INTO mirrors (user_id,kind,body,period_start,period_end,created_at) VALUES (?,?,?,?,?,?)",
+                     (uid, kind, body, since, t, t))
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def write(conn, cfg, uid):
     """Write one mirror for this traveller if one is due. Returns "mirror", "pause", "skipped" (it cost money but
-    did not pass the checks), "cap", "error", "free-error" or the reason it was not due.
+    did not pass the checks), "dropped" (history was deleted or Mirror switched off while it was being written,
+    so nothing was stored), "cap", "error", "free-error" or the reason it was not due.
     The traveller's rest period starts after anything that may have cost money, so a failure cannot repeat
     hourly; "cap" and "free-error" leave it alone, so the traveller is tried again later."""
     with cfg.lock:
@@ -431,12 +467,13 @@ def write(conn, cfg, uid):
         if not ok:
             return why
         since = user["mirror_last_at"] or 0
+        epoch = user["mirror_epoch"]
         data, corpus, recent = gather(conn, uid, since)
         if sounds_heavy(recent):  # nothing is sent and nothing is spent
-            _keep(conn, uid, "pause", PAUSE_NOTE, since)
+            kept = _keep(conn, uid, epoch, "pause", PAUSE_NOTE, since)
             conn.execute("UPDATE users SET mirror_last_at=? WHERE id=?", (db.now(), uid))
             conn.commit()
-            return "pause"
+            return "pause" if kept else "dropped"
         star_names = [s["star"] for s in data["sky_now"]["stars"]]
         messages = [{"role": "user", "content": "The traveller's data:\n" + json.dumps(data, ensure_ascii=False)}]
         outcome = "skipped"
@@ -450,13 +487,11 @@ def write(conn, cfg, uid):
                 outcome = "error" if why == "error" else "skipped"
                 break
             if out.get("pause"):
-                _keep(conn, uid, "pause", PAUSE_NOTE, since)
-                outcome = "pause"
+                outcome = "pause" if _keep(conn, uid, epoch, "pause", PAUSE_NOTE, since) else "dropped"
                 break
             text = (out.get("reflection") or "").strip()
             if not check(text, out.get("quotes") or [], corpus, star_names):
-                _keep(conn, uid, "mirror", text, since)
-                outcome = "mirror"
+                outcome = "mirror" if _keep(conn, uid, epoch, "mirror", text, since) else "dropped"
                 break
         conn.execute("UPDATE users SET mirror_last_at=? WHERE id=?", (db.now(), uid))
         conn.commit()

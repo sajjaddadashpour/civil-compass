@@ -407,5 +407,100 @@ class M(unittest.TestCase):
         self.assertEqual(c.api("GET", "/api/me/mirror")[0], 401)
 
 
+    # ---------- deleting while a mirror is being written (Board 0051, Mathematician) ----------
+    def _in_flight(self, act):
+        """Start a mirror, hold it inside the model call, run act(client, token) meanwhile, then let it finish.
+        Returns (outcome of the write, mirrors stored for the traveller)."""
+        import threading
+        started, release = threading.Event(), threading.Event()
+        fake = Fake([reply()])
+        plain = fake.create
+
+        def held(**kw):
+            started.set()
+            self.assertTrue(release.wait(10))
+            return plain(**kw)
+        fake.create = held
+        app = self.app(fake)
+        c, tok = self.traveller(app)
+        conn = self.conn()
+        uid = conn.execute("SELECT id FROM users WHERE handle='zephyrine'").fetchone()["id"]
+        conn.close()
+        out = {}
+
+        def run():
+            wc = self.conn()
+            try:
+                out["outcome"] = mirror.write(wc, app.mirror, uid)
+            finally:
+                wc.close()
+        th = threading.Thread(target=run)
+        th.start()
+        self.assertTrue(started.wait(10))
+        act(c, tok)
+        release.set()
+        th.join(10)
+        self.assertFalse(th.is_alive())
+        conn = self.conn()
+        rows = conn.execute("SELECT body FROM mirrors WHERE user_id=?", (uid,)).fetchall()
+        conn.close()
+        return out["outcome"], rows
+
+    def test_history_deleted_during_a_write_drops_the_mirror(self):
+        outcome, rows = self._in_flight(lambda c, tok: self.assertEqual(
+            c.api("DELETE", "/api/me/history", token=tok)[0], 200))
+        self.assertEqual((outcome, rows), ("dropped", []))
+        [row] = self.spend_rows()  # the call was still paid for, and is in the ledger
+        self.assertEqual(row["status"], "settled")
+
+    def test_mirror_switched_off_during_a_write_drops_the_mirror(self):
+        outcome, rows = self._in_flight(lambda c, tok: self.assertEqual(
+            c.api("PUT", "/api/me/mirror", {"on": False}, tok)[0], 200))
+        self.assertEqual((outcome, rows), ("dropped", []))
+
+    def test_switched_off_and_on_again_during_a_write_still_drops(self):
+        def act(c, tok):
+            c.api("PUT", "/api/me/mirror", {"on": False}, tok)
+            c.api("PUT", "/api/me/mirror", {"on": True}, tok)
+        self.assertEqual(self._in_flight(act), ("dropped", []))
+
+    def test_all_mirrors_deleted_during_a_write_drops_the_mirror(self):
+        outcome, rows = self._in_flight(lambda c, tok: self.assertEqual(
+            c.api("DELETE", "/api/me/mirror", token=tok)[0], 200))
+        self.assertEqual((outcome, rows), ("dropped", []))
+
+    def test_web_delete_history_during_a_write_drops_the_mirror(self):
+        def act(c, tok):
+            conn = self.conn()
+            uid = conn.execute("SELECT id FROM users WHERE handle='zephyrine'").fetchone()["id"]
+            app = c.app
+            n = app.do_forget(conn, {"id": uid})
+            conn.close()
+            self.assertEqual(n[2], 0)
+        self.assertEqual(self._in_flight(act), ("dropped", []))
+
+    def test_nothing_deleted_during_a_write_keeps_the_mirror(self):
+        outcome, rows = self._in_flight(lambda c, tok: None)
+        self.assertEqual((outcome, [r["body"] for r in rows]), ("mirror", [GOOD]))
+
+    # ---------- other ways of quoting ----------
+    def test_every_way_of_quoting_must_be_their_words(self):
+        corpus = list(WHYS.values())
+        self.assertEqual(mirror.check(GOOD, corpus, corpus, []), "")
+        for q in ("«honesty is a lonely road»", "‘honesty is a lonely road’", "`honesty is a lonely road`",
+                  "'honesty is a lonely road'", "„honesty is a lonely road“", "‹honesty is a lonely road›"):
+            self.assertIn("not in their words", mirror.check(GOOD + f" You also wrote {q}.", [], corpus, []), q)
+        # Their own words are fine however they are quoted, and apostrophes inside words are not quotes.
+        self.assertEqual(mirror.check(GOOD + " You wrote «Fear is the price of saying what I see».", [], corpus, []), "")
+        self.assertEqual(mirror.check(GOOD + " It's your sky, and it doesn't hurry.", [], corpus, []), "")
+        self.assertEqual(mirror.check(GOOD + " You wrote 'Other people's pain is as real as mine.'", [], corpus, []), "")
+
+    def test_a_quote_cannot_start_or_end_inside_a_word(self):
+        corpus = ["I would rather be trusted than liked."]
+        self.assertIn("not in their words", mirror.check(GOOD, ["ould rather be trusted"], corpus, []))
+        self.assertIn("not in their words", mirror.check(GOOD, ["rather be trusted than like"], corpus, []))
+        self.assertEqual(mirror.check(GOOD, ["rather be trusted than liked"], corpus + list(WHYS.values()), []), "")
+
+
 if __name__ == "__main__":
     unittest.main()

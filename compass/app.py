@@ -482,7 +482,9 @@ class App:
                 for r in conn.execute("SELECT * FROM mirrors WHERE user_id=? ORDER BY id DESC LIMIT 100", (uid,))]
 
     def do_mirror_on(self, conn, user, on):
-        conn.execute("UPDATE users SET mirror_on=?, mirror_changed_at=? WHERE id=?", (1 if on else 0, db.now(), user["id"]))
+        # Switching off also bumps mirror_epoch, so a mirror being written right now is dropped (mirror._keep).
+        conn.execute("UPDATE users SET mirror_on=?, mirror_changed_at=?, mirror_epoch=mirror_epoch+? WHERE id=?",
+                     (1 if on else 0, db.now(), 0 if on else 1, user["id"]))
         conn.commit()
 
     def do_mirror_now(self, conn, user):
@@ -508,6 +510,8 @@ class App:
     def do_mirror_delete(self, conn, user, mid=None):
         if mid is None:
             n = conn.execute("DELETE FROM mirrors WHERE user_id=?", (user["id"],)).rowcount
+            # A mirror being written right now is dropped too (mirror._keep).
+            conn.execute("UPDATE users SET mirror_epoch=mirror_epoch+1 WHERE id=?", (user["id"],))
         else:
             n = conn.execute("DELETE FROM mirrors WHERE id=? AND user_id=?", (mid, user["id"])).rowcount
             if not n:
@@ -546,9 +550,9 @@ class App:
 <ul><li>Mirror writes only when your sky has really changed, and for now at most once a month. Dates on this page are in UTC. The more you write and change, the more it has to reflect.</li>
 <li>It reads only what you wrote or placed yourself, never anyone else's words, and leaves out anything a moderator hid.</li>
 <li>To write it, your words are sent to Claude, an AI model made by Anthropic, together with the names of your stars and the titles of the questions you answered, for context. Your handle and name are not sent. This is the one exception in <a href="/research#your-data">our promise on your data</a>.</li>
-<li>Each mirror is written to describe, not to judge, and it quotes only your own words. It is checked before you see it, and a mirror that fails the checks is not shown.</li>
+<li>Each mirror is written to describe, not to judge, and it quotes only your own words. It is checked automatically before you see it, and a mirror that fails the checks is not shown.</li>
 <li>Mirrors are private: only you can see them on Civil Compass. They are never shown to anyone else and never used for research.</li>
-<li>If something you wrote sounds heavy, Mirror pauses instead of writing about it.</li>
+<li>If something you wrote sounds heavy, Mirror pauses instead of writing about it. This check reads English only for now, so it can miss heavy writing in other languages.</li>
 <li>Switching Mirror off keeps the mirrors you have until you delete them. Deleting your history on My compass deletes them too.</li></ul></section>
 <h2>Your mirrors</h2>
 {"<ol class='plain mirrors'>" + rows + "</ol>" if rows else "<p>No mirrors yet.</p>"}
@@ -1519,6 +1523,8 @@ person who runs Civil Compass can set a new password, on the server.</p></sectio
         n = conn.execute("DELETE FROM constellation_versions WHERE user_id=?", (user["id"],)).rowcount
         a = conn.execute("DELETE FROM response_versions WHERE user_id=?", (user["id"],)).rowcount
         mi = conn.execute("DELETE FROM mirrors WHERE user_id=?", (user["id"],)).rowcount
+        # A mirror being written right now, from the history just deleted, is dropped instead of stored (mirror._keep).
+        conn.execute("UPDATE users SET mirror_epoch=mirror_epoch+1 WHERE id=?", (user["id"],))
         # The dated model log goes with past shapes; it starts again from the model stated now, if any. Its
         # baseline row is written first, so it is dated no later than the baseline shape and always covers it.
         conn.execute("DELETE FROM model_log WHERE user_id=?", (user["id"],))

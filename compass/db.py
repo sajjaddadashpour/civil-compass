@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS users (
   mirror_on INTEGER NOT NULL DEFAULT 0,
   mirror_changed_at INTEGER,
   mirror_last_at INTEGER,
+  mirror_epoch INTEGER NOT NULL DEFAULT 0,
   model_family TEXT,
   model_name TEXT,
   model_setup TEXT,
@@ -270,6 +271,10 @@ def init(path, founder_handle=None, founder_name="Civil Compass"):
         conn.execute("ALTER TABLE users ADD COLUMN mirror_on INTEGER NOT NULL DEFAULT 0")
         conn.execute("ALTER TABLE users ADD COLUMN mirror_changed_at INTEGER")
         conn.execute("ALTER TABLE users ADD COLUMN mirror_last_at INTEGER")
+    if "mirror_epoch" not in {r[1] for r in conn.execute("PRAGMA table_info(users)")}:
+        # Bumped whenever history is deleted, Mirror is switched off or all mirrors are deleted, so a mirror
+        # still being written at that moment is dropped instead of stored (see mirror.write).
+        conn.execute("ALTER TABLE users ADD COLUMN mirror_epoch INTEGER NOT NULL DEFAULT 0")
     ncols = {r[1] for r in conn.execute("PRAGMA table_info(notices)")}
     if "redacted_at" not in ncols:  # databases created before v1.4: the owner may blank a notice that leaks data
         conn.execute("ALTER TABLE notices ADD COLUMN redacted_at INTEGER")
