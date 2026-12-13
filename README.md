@@ -50,6 +50,16 @@ Dockerfile) and only when `ANTHROPIC_API_KEY` is set. Without the key the site r
    deletes all mirrors is dropped, not stored (the call is still paid for). The check that pauses Mirror
    on heavy writing reads English only for now.
 
+## Logs
+
+Request lines go to stdout (Railway shows them as info) as `METHOD /path STATUS`, with no client
+address and no query string. Only 5xx lines (except 501, a method the server does not speak) and crash tracebacks go to stderr, so Railway's error
+view shows real problems. Bots probing for files the site never serves (`/.env`, `/.git/config`,
+`*.php`, `/wp-admin/` ...) still get a 404, but are summed up in one line at most every 10 minutes
+instead of one line each; requests too broken to parse are counted the same way. At most 200
+distinct probe paths are kept per window (the rest count as "(other paths)"), and every
+unprintable character in a logged method or path is escaped as `\xNN`. See `compass/accesslog.py`.
+
 ## Moderation
 
 Signed-in travellers can report any question, answer, reflection, star or person. Moderators see

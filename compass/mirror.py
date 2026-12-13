@@ -551,7 +551,7 @@ def start_worker(db_path, cfg, every=3600):
             try:
                 run_due(db_path, cfg)
             except Exception as e:  # noqa: BLE001 - never let one failure stop the loop
-                print("mirror: run failed:", type(e).__name__)
+                print("mirror: run failed:", type(e).__name__, flush=True)
             time.sleep(every)
 
     t = threading.Thread(target=loop, name="mirror", daemon=True)
