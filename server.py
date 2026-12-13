@@ -9,8 +9,10 @@ Environment:
   TRUST_PROXY    set to 1 behind Railway so rate limits use X-Real-IP (set by Railway's edge)
 """
 import os
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from compass.accesslog import AccessLog
 from compass.app import App
 
 DATA = os.environ.get("DATA_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
@@ -19,6 +21,7 @@ APP = App(os.path.join(DATA, "compass.db"), founder=os.environ.get("FOUNDER", "s
           founder_name=os.environ.get("FOUNDER_NAME", "Civil Compass"))
 TRUST_PROXY = os.environ.get("TRUST_PROXY") == "1"
 MAX_BODY = 64 * 1024
+LOG = AccessLog()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -45,6 +48,20 @@ class Handler(BaseHTTPRequestHandler):
 
     do_GET = do_POST = do_PUT = _go
 
+    # Access lines: stdout (info) for normal requests, stderr only for 5xx, bot probes summed up.
+    # See compass/accesslog.py. Uncaught exceptions still print their traceback to stderr.
+    def log_request(self, code="-", size="-"):
+        LOG.request(getattr(self, "command", None), getattr(self, "path", ""), getattr(code, "value", code))
+
+    def log_error(self, format, *args):
+        if format.startswith("code "):
+            return  # send_error's own note; the access line for the same request follows
+        self.log_message(format, *args)
+
+    def log_message(self, format, *args):
+        sys.stdout.write("civil-compass: " + (format % args) + "\n")
+        sys.stdout.flush()
+
     def do_HEAD(self):
         self.command = "GET"
         self._go()
@@ -52,5 +69,6 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
-    print(f"Civil Compass on http://0.0.0.0:{port}  (data: {DATA})")
+    print(f"Civil Compass on http://0.0.0.0:{port}  (data: {DATA})", flush=True)
+    LOG.start()
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

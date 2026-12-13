@@ -36,6 +36,14 @@ Python 3.9+ standard library only. Data is one SQLite file in `DATA_DIR` (defaul
 4. Open a Railway shell and run `python3 manage.py set-password sajjad` to claim the founder
    (moderator) account. The four starter questions are posted under it.
 
+## Logs
+
+Request lines go to stdout (Railway shows them as info) as `METHOD /path STATUS`, with no client
+address and no query string. Only 5xx lines and crash tracebacks go to stderr, so Railway's error
+view shows real problems. Bots probing for files the site never serves (`/.env`, `/.git/config`,
+`*.php`, `/wp-admin/` ...) still get a 404, but are summed up in one line at most every 10 minutes
+instead of one line each. See `compass/accesslog.py`.
+
 ## Moderation
 
 Signed-in travellers can report any question, answer, reflection, star or person. Moderators see
