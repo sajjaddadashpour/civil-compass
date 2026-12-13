@@ -114,9 +114,10 @@ class AccessLogTest(unittest.TestCase):
         self.assertEqual(len(clean_method("A" * 1000)), 40)
         log, out, err, _ = make_log()
         log.request("G\x1b]0;evil\x07ET", "/sky", 501)
-        self.assertEqual(err.getvalue(), "G\\x1b]0;evil\\x07ET /sky 501\n")
+        self.assertEqual(out.getvalue(), "G\\x1b]0;evil\\x07ET /sky 501\n")
+        self.assertEqual(err.getvalue(), "")
         log.request("\x9b2J", "/sky", 200)
-        self.assertEqual(out.getvalue(), "\\x9b2J /sky 200\n")
+        self.assertEqual(out.getvalue().splitlines()[-1], "\\x9b2J /sky 200")
 
     def test_distinct_probe_paths_are_capped(self):
         log, out, err, _ = make_log()
@@ -154,6 +155,14 @@ class AccessLogTest(unittest.TestCase):
         self.assertIn("3 scanner requests", line)
         self.assertIn("1 for files this site never serves (answered 404) and 2 too malformed", line)
         self.assertNotIn("all answered 404", line)
+
+    def test_501_is_info_but_other_5xx_are_errors(self):
+        log, out, err, _ = make_log()
+        log.request("CONNECT", "example.com:443", 501)
+        log.request("GET", "/sky", 500)
+        log.request("GET", "/sky", 503)
+        self.assertEqual(out.getvalue(), "CONNECT example.com:443 501\n")
+        self.assertEqual(err.getvalue(), "GET /sky 500\nGET /sky 503\n")
 
     def test_malformed_includes_414_and_505(self):
         log, out, err, _ = make_log()
@@ -266,9 +275,10 @@ class ServerTest(unittest.TestCase):
         self.raw(b"G\x1b]0;evil\x07ET /sky HTTP/1.1\r\n\r\n")
         self.raw(b"\xc2\x9b2J /sky HTTP/1.1\r\n\r\n")
         self.httpd.shutdown()
-        err = self.err.getvalue()
-        self.assertIn("G\\x1b]0;evil\\x07ET /sky 501\n", err)
-        self.assertIn("\\xc2\\x9b2J /sky 501\n", err)
+        err, out = self.err.getvalue(), self.out.getvalue()
+        self.assertEqual(err, "")  # 501 is the client's doing: info, not an error
+        self.assertIn("G\\x1b]0;evil\\x07ET /sky 501\n", out)
+        self.assertIn("\\xc2\\x9b2J /sky 501\n", out)
         for bad in "\x1b\x07\x7f\x9b\xc2":
             self.assertNotIn(bad, err + self.out.getvalue())
 

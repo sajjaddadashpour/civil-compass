@@ -18,6 +18,7 @@ What this does:
   "(other paths)", so a scanner sending random names cannot grow the server's memory.
 - Every printed character outside printable ASCII is escaped as \\xNN, in the method as well as
   the path, so a request cannot put terminal control sequences into the log.
+- 501 (a method http.server does not speak, nearly always a bot) prints on stdout, not stderr.
 - Lines carry no client address and no query string. The address Python sees is Railway's
   internal proxy (100.64.x.x), so it told nothing, and a query string could hold something private.
 """
@@ -29,6 +30,9 @@ from collections import Counter
 
 SUMMARY_SECONDS = 600
 MAX_KEYS = 200  # distinct probe paths remembered per summary window
+# http.server sends 501 itself when a client uses a method it does not speak (CONNECT, OPTIONS,
+# PROPFIND, garbage). That is the client's doing, not a fault here, so it prints as info.
+CLIENT_5XX = {501}
 OTHER = "(other paths)"
 MALFORMED = "(malformed request)"
 
@@ -103,7 +107,7 @@ class AccessLog:
             return
         self.flush()
         line = f"{clean_method(method) or '-'} {path or '-'} {status}"
-        if status >= 500:
+        if status >= 500 and status not in CLIENT_5XX:
             self._print(self.err or sys.stderr, line)
         else:
             self._print(self.out or sys.stdout, line)
