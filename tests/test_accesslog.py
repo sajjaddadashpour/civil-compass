@@ -265,6 +265,63 @@ class ServerTest(unittest.TestCase):
         s.close()
         return resp
 
+    def raw_all(self, data):
+        """Send, then read until the server closes the connection (HTTP/1.0 closes after one answer)."""
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        s.sendall(data)
+        chunks = []
+        while True:
+            c = s.recv(65536)
+            if not c:
+                break
+            chunks.append(c)
+        s.close()
+        return b"".join(chunks)
+
+    def test_head_has_headers_but_no_body(self):
+        get = self.raw_all(b"GET /sky HTTP/1.1\r\nHost: x\r\n\r\n")
+        head = self.raw_all(b"HEAD /sky HTTP/1.1\r\nHost: x\r\n\r\n")
+        gh, gb = get.split(b"\r\n\r\n", 1)
+        hh, hb = head.split(b"\r\n\r\n", 1)
+        self.assertTrue(head.startswith(b"HTTP/1.0 200"))
+        self.assertGreater(len(gb), 1000)
+        self.assertEqual(hb, b"")  # no body for HEAD
+        length = [l for l in hh.split(b"\r\n") if l.lower().startswith(b"content-length:")]
+        self.assertEqual(length, [b"Content-Length: %d" % len(gb)])  # same length GET would send
+        # Errors and plain-text twins too
+        self.assertEqual(self.raw_all(b"HEAD /q/424242 HTTP/1.1\r\nHost: x\r\n\r\n").split(b"\r\n\r\n", 1)[1], b"")
+        self.assertEqual(self.raw_all(b"HEAD /llms.txt HTTP/1.1\r\nHost: x\r\n\r\n").split(b"\r\n\r\n", 1)[1], b"")
+
+    def test_head_is_routed_as_get(self):
+        seen = []
+        real = self.server_mod.APP.handle
+        def spy(method, *a, **k):
+            seen.append(method)
+            return real(method, *a, **k)
+        self.server_mod.APP.handle = spy
+        self.raw_all(b"HEAD /sky HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertEqual(seen, ["GET"])
+
+    def test_bad_content_length_is_400_not_a_crash(self):
+        for cl in [b"abc", b"-5", b"+5", b"5 5", b"0x10", b"\xb2", b"99999999999999999999999"]:
+            resp = self.raw_all(b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: " + cl + b"\r\n\r\nhandle=a")
+            self.assertTrue(resp.startswith(b"HTTP/1.0 400"), (cl, resp[:60]))
+        resp = self.raw_all(b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd")
+        self.assertTrue(resp.startswith(b"HTTP/1.0 400"), resp[:60])
+        self.httpd.shutdown()
+        self.assertNotIn("Traceback", self.err.getvalue())
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_good_content_length_still_works(self):
+        # Same value twice is fine; spaces around it are fine; a missing header means no body.
+        for hdrs in [b"Content-Length: 0\r\n", b"Content-Length:  0 \r\n",
+                     b"Content-Length: 0\r\nContent-Length: 0\r\n", b""]:
+            resp = self.raw_all(b"POST /logout HTTP/1.1\r\nHost: x\r\n" + hdrs + b"\r\n")
+            self.assertFalse(resp.startswith(b"HTTP/1.0 400"), (hdrs, resp[:60]))
+        resp = self.raw_all(b"POST /login HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded"
+                            b"\r\nContent-Length: 21\r\n\r\nhandle=a&password=bbb")
+        self.assertFalse(resp.startswith(b"HTTP/1.0 400"), resp[:60])
+
     def test_requests_logged_quietly(self):
         self.assertEqual(self.get("/llms.txt"), 200)
         self.assertEqual(self.get("/.env"), 404)
@@ -276,7 +333,7 @@ class ServerTest(unittest.TestCase):
         out, err = self.out.getvalue(), self.err.getvalue()
         self.assertIn("GET /llms.txt 200\n", out)
         self.assertIn("GET /q/424242 404\n", out)
-        self.assertIn("GET /sky 200\n", out)
+        self.assertIn("HEAD /sky 200\n", out)
         self.assertNotIn(".env", out)
         self.assertNotIn("wp-login", out)
         self.assertNotIn("127.0.0.1", out)
