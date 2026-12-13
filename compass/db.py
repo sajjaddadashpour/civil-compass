@@ -17,6 +17,10 @@ CREATE TABLE IF NOT EXISTS users (
   hidden INTEGER NOT NULL DEFAULT 0,
   research_optin INTEGER NOT NULL DEFAULT 0,
   research_changed_at INTEGER,
+  mirror_on INTEGER NOT NULL DEFAULT 0,
+  mirror_changed_at INTEGER,
+  mirror_last_at INTEGER,
+  mirror_epoch INTEGER NOT NULL DEFAULT 0,
   model_family TEXT,
   model_name TEXT,
   model_setup TEXT,
@@ -107,6 +111,18 @@ CREATE TABLE IF NOT EXISTS reports (
   resolved INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
+-- Every version of a traveller's answer, kept so a traveller can see how their thinking changed. Only its
+-- author can read it on Civil Compass. The public question page shows only the current answer.
+CREATE TABLE IF NOT EXISTS response_versions (
+  id INTEGER PRIMARY KEY,
+  response_id INTEGER NOT NULL REFERENCES responses(id),
+  question_id INTEGER NOT NULL REFERENCES questions(id),
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  body TEXT NOT NULL,
+  cause TEXT NOT NULL CHECK (cause IN ('traveller','baseline')),
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS answers_by_user ON response_versions (user_id, id);
 CREATE TABLE IF NOT EXISTS research_consent (
   id INTEGER PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id),
@@ -114,6 +130,29 @@ CREATE TABLE IF NOT EXISTS research_consent (
   at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS consent_by_user ON research_consent(user_id, at);
+CREATE TABLE IF NOT EXISTS mirrors (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  kind TEXT NOT NULL CHECK (kind IN ('mirror','pause')),
+  body TEXT NOT NULL,
+  period_start INTEGER NOT NULL,
+  period_end INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mirrors_by_user ON mirrors(user_id, id);
+-- Mirror's spending, for its own monthly cap. Holds no traveller's id or words.
+CREATE TABLE IF NOT EXISTS mirror_spend (
+  id INTEGER PRIMARY KEY,
+  month TEXT NOT NULL,
+  at INTEGER NOT NULL,
+  model TEXT NOT NULL,
+  microdollars INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('reserved','settled')),
+  outcome TEXT NOT NULL,
+  input_tokens INTEGER,
+  output_tokens INTEGER
+);
+CREATE INDEX IF NOT EXISTS spend_by_month ON mirror_spend(month);
 CREATE TABLE IF NOT EXISTS notices (
   id INTEGER PRIMARY KEY,
   title TEXT NOT NULL,
@@ -228,6 +267,14 @@ def init(path, founder_handle=None, founder_name="Civil Compass"):
     if "research_optin" not in cols:  # databases created before v1.3: everyone starts opted out
         conn.execute("ALTER TABLE users ADD COLUMN research_optin INTEGER NOT NULL DEFAULT 0")
         conn.execute("ALTER TABLE users ADD COLUMN research_changed_at INTEGER")
+    if "mirror_on" not in cols:  # databases created before Mirror: everyone starts with it off
+        conn.execute("ALTER TABLE users ADD COLUMN mirror_on INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE users ADD COLUMN mirror_changed_at INTEGER")
+        conn.execute("ALTER TABLE users ADD COLUMN mirror_last_at INTEGER")
+    if "mirror_epoch" not in {r[1] for r in conn.execute("PRAGMA table_info(users)")}:
+        # Bumped whenever history is deleted, Mirror is switched off or all mirrors are deleted, so a mirror
+        # still being written at that moment is dropped instead of stored (see mirror.write).
+        conn.execute("ALTER TABLE users ADD COLUMN mirror_epoch INTEGER NOT NULL DEFAULT 0")
     ncols = {r[1] for r in conn.execute("PRAGMA table_info(notices)")}
     if "redacted_at" not in ncols:  # databases created before v1.4: the owner may blank a notice that leaks data
         conn.execute("ALTER TABLE notices ADD COLUMN redacted_at INTEGER")
