@@ -194,3 +194,8 @@ ul.lines li p { margin: .1rem 0; }
 .notices li { border-top: 1px solid var(--line); padding-top: 1rem; margin-bottom: 1.5rem; }
 .notices h2 { margin: 0 0 .2rem; }
 .notice-bar p { margin: .15rem 0; }
+
+/* One-time recovery code, shown once after sign-up, a reset or on request */
+.recovery-code { margin: 1.2rem 0; }
+.recovery-code code { display: inline-block; padding: .6rem .9rem; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--paper-2); font-size: 1.15rem; letter-spacing: .02em; word-break: break-all; user-select: all; }
