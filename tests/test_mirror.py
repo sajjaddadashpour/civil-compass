@@ -501,6 +501,69 @@ class M(unittest.TestCase):
         self.assertIn("not in their words", mirror.check(GOOD, ["rather be trusted than like"], corpus, []))
         self.assertEqual(mirror.check(GOOD, ["rather be trusted than liked"], corpus + list(WHYS.values()), []), "")
 
+    def test_answers_to_a_hidden_question_are_never_sent(self):
+        fake = Fake([reply()])
+        app = self.app(fake)
+        c, tok = self.traveller(app)
+        body = "An answer under a question a moderator later hid. " + "h" * 60
+        self.assertEqual(c.api("POST", "/api/q/1/respond", {"body": body}, tok)[0], 200)
+        conn = self.conn()
+        title = conn.execute("SELECT title FROM questions WHERE id=1").fetchone()[0]
+        conn.execute("UPDATE questions SET hidden=1 WHERE id=1")
+        conn.commit()
+        conn.close()
+        mirror.run_due(self.path, app.mirror)
+        sent = json.dumps(fake.sent[0]["messages"], ensure_ascii=False)
+        self.assertNotIn("moderator later hid", sent)
+        self.assertNotIn(title, sent)
+
+    def test_nearly_used_budget_sends_nothing_not_even_to_count(self):
+        fake = Fake([reply()])
+        counted = []
+        fake.count_tokens = lambda **kw: counted.append(kw) or NS(input_tokens=3000)
+        app = self.app(fake, cap=0.05)
+        c, tok = self.traveller(app)
+        conn = self.conn()
+        uid = conn.execute("SELECT id FROM users WHERE handle='zephyrine'").fetchone()["id"]
+        self.assertEqual(mirror.write(conn, app.mirror, uid), "cap")
+        last = conn.execute("SELECT mirror_last_at FROM users WHERE id=?", (uid,)).fetchone()[0]
+        conn.close()
+        self.assertEqual((counted, fake.creates, last), ([], 0, None))
+
+    def test_withdrawn_before_the_retry_is_not_sent_again(self):
+        bad = reply(GOOD.replace("trusted than liked", "loved than feared"))
+        fake = Fake([bad, reply()])
+        plain = fake.create
+        app = self.app(fake)
+        c, tok = self.traveller(app)
+
+        def then_switch_off(**kw):
+            r = plain(**kw)
+            if fake.creates == 1:  # the first try is answered; the traveller switches Mirror off before the retry
+                c.api("PUT", "/api/me/mirror", {"on": False}, tok)
+            return r
+        fake.create = then_switch_off
+        self.assertEqual(list(mirror.run_due(self.path, app.mirror).values()), ["dropped"])
+        self.assertEqual(fake.creates, 1)
+        conn = self.conn()
+        self.assertIsNotNone(conn.execute("SELECT mirror_last_at FROM users WHERE handle='zephyrine'").fetchone()[0])
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM mirrors").fetchone()[0], 0)
+        conn.close()
+
+    def test_a_failure_after_a_paid_call_still_starts_the_rest(self):
+        fake = Fake([reply()])
+        app = self.app(fake)
+        c, tok = self.traveller(app)
+        conn = self.conn()
+        uid = conn.execute("SELECT id FROM users WHERE handle='zephyrine'").fetchone()["id"]
+        with mock.patch.object(mirror, "_keep", side_effect=RuntimeError("disk full")):
+            with self.assertRaises(RuntimeError):
+                mirror.write(conn, app.mirror, uid)
+        self.assertEqual(fake.creates, 1)
+        self.assertIsNotNone(conn.execute("SELECT mirror_last_at FROM users WHERE id=?", (uid,)).fetchone()[0])
+        self.assertEqual(mirror.write(conn, app.mirror, uid), "resting")
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

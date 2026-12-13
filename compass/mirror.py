@@ -337,7 +337,7 @@ def gather(conn, uid, since):
         data["earlier_path_writing"] = earlier
     answers = []
     for r in conn.execute("SELECT r.id, q.title, r.body, r.updated_at FROM responses r JOIN questions q ON "
-                          "q.id=r.question_id WHERE r.user_id=? AND r.hidden=0 ORDER BY r.updated_at DESC LIMIT 20",
+                          "q.id=r.question_id WHERE r.user_id=? AND r.hidden=0 AND q.hidden=0 ORDER BY r.updated_at DESC LIMIT 20",
                           (uid,)).fetchall():
         corpus.append(r["body"][:3000])
         if r["updated_at"] > since:
@@ -476,26 +476,50 @@ def write(conn, cfg, uid):
             return "pause" if kept else "dropped"
         star_names = [s["star"] for s in data["sky_now"]["stars"]]
         messages = [{"role": "user", "content": "The traveller's data:\n" + json.dumps(data, ensure_ascii=False)}]
+        if resting(conn, cfg):  # the month's budget is nearly used: send nothing, not even to count tokens
+            return "cap"
         outcome = "skipped"
-        for _ in range(2):  # one retry when a check fails
-            out, why = _attempt(conn, cfg, SYSTEM, messages)
-            if why in ("cap", "free-error"):
-                if outcome == "skipped" and _ == 0:
-                    return why
-                break  # the first try already cost money
-            if out is None:
-                outcome = "error" if why == "error" else "skipped"
-                break
-            if out.get("pause"):
-                outcome = "pause" if _keep(conn, uid, epoch, "pause", PAUSE_NOTE, since) else "dropped"
-                break
-            text = (out.get("reflection") or "").strip()
-            if not check(text, out.get("quotes") or [], corpus, star_names):
-                outcome = "mirror" if _keep(conn, uid, epoch, "mirror", text, since) else "dropped"
-                break
-        conn.execute("UPDATE users SET mirror_last_at=? WHERE id=?", (db.now(), uid))
-        conn.commit()
-        return outcome
+        try:
+            outcome = _tries(conn, cfg, uid, epoch, since, messages, corpus, star_names)
+        finally:
+            # Whatever happened after a call that may have cost money, the rest period starts, so a failure
+            # cannot repeat hourly. "cap" and "free-error" before any spending leave it alone.
+            if outcome not in ("cap", "free-error", "withdrawn-before-sending"):
+                conn.rollback()
+                conn.execute("UPDATE users SET mirror_last_at=? WHERE id=?", (db.now(), uid))
+                conn.commit()
+        return "dropped" if outcome == "withdrawn-before-sending" else outcome
+
+
+def _still_wanted(conn, uid, epoch):
+    """Mirror is still on, the traveller is not hidden and nothing was deleted since the data was gathered."""
+    u = conn.execute("SELECT mirror_on, mirror_epoch, hidden FROM users WHERE id=?", (uid,)).fetchone()
+    return bool(u and u["mirror_on"] and not u["hidden"] and u["mirror_epoch"] == epoch)
+
+
+def _tries(conn, cfg, uid, epoch, since, messages, corpus, star_names):
+    outcome = "skipped"
+    for _ in range(2):  # one retry when a check fails
+        # Check again before every call: if the traveller deleted their history or switched Mirror off
+        # meanwhile, their words are not sent again.
+        if not _still_wanted(conn, uid, epoch):
+            return "withdrawn-before-sending" if _ == 0 else "dropped"
+        out, why = _attempt(conn, cfg, SYSTEM, messages)
+        if why in ("cap", "free-error"):
+            if outcome == "skipped" and _ == 0:
+                return why
+            break  # the first try already cost money
+        if out is None:
+            outcome = "error" if why == "error" else "skipped"
+            break
+        if out.get("pause"):
+            outcome = "pause" if _keep(conn, uid, epoch, "pause", PAUSE_NOTE, since) else "dropped"
+            break
+        text = (out.get("reflection") or "").strip()
+        if not check(text, out.get("quotes") or [], corpus, star_names):
+            outcome = "mirror" if _keep(conn, uid, epoch, "mirror", text, since) else "dropped"
+            break
+    return outcome
 
 
 def run_due(db_path, cfg):
