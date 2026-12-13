@@ -10,7 +10,7 @@ import unittest
 from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from compass.accesslog import AccessLog, clean_path, is_probe  # noqa: E402
+from compass.accesslog import MAX_KEYS, OTHER, AccessLog, clean_method, clean_path, is_probe  # noqa: E402
 
 
 class Clock:
@@ -107,6 +107,97 @@ class AccessLogTest(unittest.TestCase):
         self.assertIn("2 scanner requests", out.getvalue())
         self.assertIn("(malformed request) x2", out.getvalue())
 
+    def test_method_control_bytes_escaped(self):
+        self.assertEqual(clean_method("G\x1b]0;evil\x07ET"), "G\\x1b]0;evil\\x07ET")
+        self.assertEqual(clean_method("GET\x7f"), "GET\\x7f")
+        self.assertEqual(clean_method("\x9b2J"), "\\x9b2J")
+        self.assertEqual(len(clean_method("A" * 1000)), 40)
+        log, out, err, _ = make_log()
+        log.request("G\x1b]0;evil\x07ET", "/sky", 501)
+        self.assertEqual(err.getvalue(), "G\\x1b]0;evil\\x07ET /sky 501\n")
+        log.request("\x9b2J", "/sky", 200)
+        self.assertEqual(out.getvalue(), "\\x9b2J /sky 200\n")
+
+    def test_distinct_probe_paths_are_capped(self):
+        log, out, err, _ = make_log()
+        n = MAX_KEYS * 20
+        for i in range(n):
+            log.request("GET", f"/random{i}.php", 404)
+        self.assertEqual(len(log.probes), MAX_KEYS + 1)
+        self.assertEqual(log.probes[OTHER], n - MAX_KEYS)
+        self.assertEqual(sum(log.probes.values()), n)
+        log.request("GET", "/random0.php", 404)  # a path already kept still counts under its own name
+        self.assertEqual(log.probes["/random0.php"], 2)
+        log.flush(force=True)
+        self.assertIn(f"{n + 1} scanner requests", out.getvalue())
+        self.assertIn(f"{OTHER} x{n - MAX_KEYS}", out.getvalue())
+        self.assertEqual(len(log.probes), 0)
+
+    def test_summary_names_only_top_three(self):
+        log, out, err, _ = make_log()
+        for i, p in enumerate(["/a.php", "/b.php", "/c.php", "/d.php", "/e.php"]):
+            for _ in range(10 - i):
+                log.request("GET", p, 404)
+        log.flush(force=True)
+        line = out.getvalue()
+        self.assertIn("(most asked: /a.php x10, /b.php x9, /c.php x8)", line)
+        self.assertNotIn("/d.php", line)
+        self.assertIn("all answered 404", line)
+
+    def test_summary_wording_with_malformed(self):
+        log, out, err, _ = make_log()
+        log.request("GET", "/.env", 404)
+        log.request(None, "", 400)
+        log.request(None, "", 400)
+        log.flush(force=True)
+        line = out.getvalue()
+        self.assertIn("3 scanner requests", line)
+        self.assertIn("1 for files this site never serves (answered 404) and 2 too malformed", line)
+        self.assertNotIn("all answered 404", line)
+
+    def test_malformed_includes_414_and_505(self):
+        log, out, err, _ = make_log()
+        log.request("", "", 414)    # http.server sets the method to '' for a too-long line
+        log.request(None, "", 505)  # bad HTTP version: before the method is known, not a server error
+        self.assertEqual(out.getvalue() + err.getvalue(), "")
+        self.assertEqual(log.probes["(malformed request)"], 2)
+
+    def test_no_method_but_success_still_prints(self):
+        log, out, err, _ = make_log()
+        log.request(None, "/x", 200)
+        self.assertEqual(out.getvalue(), "- /x 200\n")
+
+    def test_broken_stream_never_raises(self):
+        class Broken:
+            def write(self, s):
+                raise OSError("pipe closed")
+
+            def flush(self):
+                raise OSError("pipe closed")
+        log = AccessLog(out=Broken(), err=Broken())
+        log.request("GET", "/", 200)
+        log.request("GET", "/", 500)
+
+    def test_background_thread_flushes_and_is_daemon(self):
+        clock = Clock()
+        out = io.StringIO()
+        log = AccessLog(out=out, err=io.StringIO(), clock=clock, wall=lambda: 0.0, every=600)
+        log.request("GET", "/.env", 404)
+        clock.t += 600
+        ticks, done, never = [], threading.Event(), threading.Event()
+
+        def sleep(seconds):
+            ticks.append(seconds)
+            if len(ticks) > 1:
+                done.set()
+                never.wait()  # park the daemon thread for the rest of the test run
+
+        t = log.start(check_every=60, sleep=sleep)
+        self.assertTrue(done.wait(5))
+        self.assertTrue(t.daemon)
+        self.assertEqual(ticks[0], 60)
+        self.assertIn("1 scanner requests", out.getvalue())
+
     def test_bad_status_never_raises(self):
         log, out, err, _ = make_log()
         log.request("GET", "/", "-")
@@ -170,6 +261,32 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(err, "")
         self.server_mod.LOG.flush(force=True)
         self.assertIn("3 scanner requests", self.out.getvalue())
+
+    def test_control_bytes_in_method_never_reach_the_log_raw(self):
+        self.raw(b"G\x1b]0;evil\x07ET /sky HTTP/1.1\r\n\r\n")
+        self.raw(b"\xc2\x9b2J /sky HTTP/1.1\r\n\r\n")
+        self.httpd.shutdown()
+        err = self.err.getvalue()
+        self.assertIn("G\\x1b]0;evil\\x07ET /sky 501\n", err)
+        self.assertIn("\\xc2\\x9b2J /sky 501\n", err)
+        for bad in "\x1b\x07\x7f\x9b\xc2":
+            self.assertNotIn(bad, err + self.out.getvalue())
+
+    def test_bad_version_and_long_line_are_counted_not_printed(self):
+        self.assertIn(b"400", self.raw(b"GET / HTTP/2.x\r\n\r\n"))
+        self.assertIn(b"505", self.raw(b"GET / HTTP/2.0\r\n\r\n"))
+        self.assertIn(b"414", self.raw(b"GET /" + b"a" * 70000 + b" HTTP/1.1\r\n\r\n"))
+        self.httpd.shutdown()
+        self.assertEqual(self.err.getvalue(), "")
+        self.assertEqual(self.out.getvalue(), "")
+        self.assertEqual(self.server_mod.LOG.probes["(malformed request)"], 3)
+
+    def test_other_server_notes_go_to_stdout_escaped(self):
+        h = self.server_mod.Handler.__new__(self.server_mod.Handler)
+        h.log_message("Request timed out: %s", "a\x1b[2Jb")
+        h.log_error("code %d, message %s", 400, "Bad request")  # send_error's note: dropped
+        self.assertEqual(self.out.getvalue(), "civil-compass: Request timed out: a\\x1b[2Jb\n")
+        self.assertEqual(self.err.getvalue(), "")
 
     def test_413_is_not_an_error(self):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)

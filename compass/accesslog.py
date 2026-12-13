@@ -12,7 +12,12 @@ What this does:
 - A 404 for a scanner path (see is_probe) is not printed. It is counted, and one summary line goes
   to stdout at most once every SUMMARY_SECONDS, naming the three most asked-for paths.
   A probe-looking path that does not answer 404 is printed like any other request.
-- A request too broken to parse (4xx before a method is known) is counted the same way.
+- A request too broken to parse (an error sent before a method is known: 400, 414, 505) is
+  counted the same way.
+- At most MAX_KEYS distinct paths are kept per window; further new paths are counted under
+  "(other paths)", so a scanner sending random names cannot grow the server's memory.
+- Every printed character outside printable ASCII is escaped as \\xNN, in the method as well as
+  the path, so a request cannot put terminal control sequences into the log.
 - Lines carry no client address and no query string. The address Python sees is Railway's
   internal proxy (100.64.x.x), so it told nothing, and a query string could hold something private.
 """
@@ -23,6 +28,9 @@ import time
 from collections import Counter
 
 SUMMARY_SECONDS = 600
+MAX_KEYS = 200  # distinct probe paths remembered per summary window
+OTHER = "(other paths)"
+MALFORMED = "(malformed request)"
 
 # Paths Civil Compass never serves, that bots ask for by the thousand. Kept narrow on purpose:
 # a real page that is missing (a deleted question, a mistyped name) still prints its 404.
@@ -43,11 +51,21 @@ def is_probe(path):
     return bool(_PROBE.search(path or ""))
 
 
+def escape(text, keep_space=False):
+    """Every character outside printable ASCII written as \\xNN (the space too, unless keep_space)."""
+    lo = " " if keep_space else "!"
+    return "".join(c if lo <= c < "\x7f" else "\\x%02x" % (ord(c) & 0xFF) for c in (text or ""))
+
+
 def clean_path(raw):
     """The path to print: query string and fragment dropped, unprintable characters escaped, capped."""
     p = (raw or "").split("?", 1)[0].split("#", 1)[0]
-    p = "".join(c if " " < c < "\x7f" else "\\x%02x" % (ord(c) & 0xFF) for c in p)
-    return p[:200]
+    return escape(p)[:200]
+
+
+def clean_method(raw):
+    """The method to print: unprintable characters escaped, capped (bots send any bytes here)."""
+    return escape(raw)[:40]
 
 
 class AccessLog:
@@ -59,8 +77,11 @@ class AccessLog:
         self.first_wall = None  # the same moment as wall time, for the summary line
 
     def _print(self, stream, line):
-        stream.write(line + "\n")
-        stream.flush()
+        try:
+            stream.write(line + "\n")
+            stream.flush()
+        except Exception:  # a broken log stream must not cost the visitor their response
+            pass
 
     def request(self, method, raw_path, status):
         """Record one answered request."""
@@ -69,17 +90,19 @@ class AccessLog:
             status = int(status)
         except (TypeError, ValueError):
             status = 0
-        if method is None and 400 <= status < 500:
-            path = "(malformed request)"  # a request line too broken to parse: always a bot
-        if (status == 404 and is_probe(path)) or path == "(malformed request)":
+        malformed = not method and status >= 400  # error sent before the request line parsed
+        if malformed or (status == 404 and is_probe(path)):
+            key = MALFORMED if malformed else path
             with self.lock:
                 if not self.probes:
                     self.first, self.first_wall = self.clock(), self.wall()
-                self.probes[path] += 1
+                if key not in self.probes and len(self.probes) >= MAX_KEYS:
+                    key = OTHER
+                self.probes[key] += 1
             self.flush()
             return
         self.flush()
-        line = f"{method or '-'} {path or '-'} {status}"
+        line = f"{clean_method(method) or '-'} {path or '-'} {status}"
         if status >= 500:
             self._print(self.err or sys.stderr, line)
         else:
@@ -91,20 +114,29 @@ class AccessLog:
             if not self.probes or (not force and self.clock() - self.first < self.every):
                 return
             total = sum(self.probes.values())
+            broken = self.probes.get(MALFORMED, 0)
             top = ", ".join(f"{p} x{n}" for p, n in self.probes.most_common(3))
             since = time.strftime("%H:%M", time.gmtime(self.first_wall))
             self.probes.clear()
+        if broken:
+            what = (f"{total - broken} for files this site never serves (answered 404) and "
+                    f"{broken} too malformed to parse (answered 4xx/505)")
+        else:
+            what = "for files this site never serves, all answered 404"
         self._print(self.out or sys.stdout,
-                    f"civil-compass: {total} scanner requests for files this site never serves since "
-                    f"{since} UTC, all answered 404 (most asked: {top})")
+                    f"civil-compass: {total} scanner requests since {since} UTC: {what} (most asked: {top})")
 
-    def start(self, check_every=60):
-        """Check once a minute in the background, so a burst is summed up even if no request follows."""
+    def start(self, check_every=60, sleep=time.sleep):
+        """Check once a minute in the background, so a burst is summed up even if no request follows.
+
+        The thread is a daemon, so it never holds the process open at shutdown. Returns the thread."""
         def loop():
             while True:
-                time.sleep(check_every)
+                sleep(check_every)
                 try:
                     self.flush()
                 except Exception:  # the log must never take the server down
                     pass
-        threading.Thread(target=loop, name="accesslog", daemon=True).start()
+        t = threading.Thread(target=loop, name="accesslog", daemon=True)
+        t.start()
+        return t

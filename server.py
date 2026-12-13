@@ -12,7 +12,7 @@ import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from compass.accesslog import AccessLog
+from compass.accesslog import AccessLog, escape
 from compass.app import App
 
 DATA = os.environ.get("DATA_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"))
@@ -59,8 +59,12 @@ class Handler(BaseHTTPRequestHandler):
         self.log_message(format, *args)
 
     def log_message(self, format, *args):
-        sys.stdout.write("civil-compass: " + (format % args) + "\n")
-        sys.stdout.flush()
+        # Other http.server notes (e.g. "Request timed out") go to stdout, escaped like access lines.
+        try:
+            sys.stdout.write("civil-compass: " + escape(format % args, keep_space=True) + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
 
     def do_HEAD(self):
         self.command = "GET"
