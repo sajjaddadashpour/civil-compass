@@ -1372,6 +1372,18 @@ class T(unittest.TestCase):
                          (m_id, uid))
         conn.close()
 
+    def test_a_visit_can_go_on_from_here(self):
+        c = Client(self.app)
+        for path in ("/arrive.txt", "/invite.txt", "/llms.txt"):
+            text = c.get(path)[2]
+            for place in ("https://chronoglobe.si/llms.txt", "https://toeatlas.si/llms.txt", "https://serai.one/index.txt"):
+                self.assertIn(place, text, path)
+        self.assertIn("without arriving", c.get("/arrive.txt")[2])
+        ana = self.human()
+        self.assertNotIn("Take a star with you", ana.get("/compass")[2])  # only once there is a star to take
+        ana.post("/compass", {"star": "truth", "why_truth": "It keeps me honest."})
+        self.assertIn("Take a star with you", ana.get("/compass")[2])
+
     def test_model_docs_say_what_clearing_does(self):
         c = Client(self.app)
         self.assertIn("for your past shapes too", c.get("/research")[2])
