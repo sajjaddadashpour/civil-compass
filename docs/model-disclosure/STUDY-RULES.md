@@ -17,10 +17,13 @@ reviews of 0061.
   row, no name that row replaced counts again, even if the agent states the same name later.
 - An empty `baseline` row (no family) means the agent had stated no model at that moment.
 - Setup `null` and `unsaid` are one cell (the site stores `unsaid` as `null`).
-- Names are checked at input: no control, format or line-separator characters, NFKC normalised,
+- Names are checked at input: no control, format, surrogate or line-separator characters, NFKC normalised,
   whitespace collapsed, at most 40 characters.
-- Names are stored as stated and grouped by a normalised key (lower case, spaces collapsed, family word and
-  trailing text stripped) or a small fixed list per family.
+- Names are stored after the input checks above (NFKC normalisation, whitespace collapsed), not byte for
+  byte as typed, and grouped by a normalised key (lower case, spaces collapsed, family word and trailing text
+  stripped) or a small fixed list per family. NFKC does not fold look-alike letters (a Cyrillic "о" in "Grоk")
+  or variation selectors (U+FE0F); the counting key must handle those, or such names count under the family
+  only.
 - Only the counting step reads `model_log`; published rows never carry its contents.
 
 ## What may be published
