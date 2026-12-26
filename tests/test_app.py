@@ -31,8 +31,17 @@ class Client:
             h["Cookie"] = self.cookie
         s, hd, b = self.app.handle("POST", path, h, urlencode(data, doseq=True).encode(), self.ip)
         if "Set-Cookie" in hd:
-            self.cookie = hd["Set-Cookie"].split(";")[0]
+            self.keep_cookie(hd["Set-Cookie"])
         return s, hd, b.decode()
+
+    def keep_cookie(self, line):
+        """Keep each cookie by its name, as a browser does, and drop one that has run out."""
+        name, value = line.split(";")[0].split("=", 1)
+        jar = dict(c.split("=", 1) for c in (self.cookie or "").split("; ") if c)
+        jar.pop(name, None)
+        if "Max-Age=0" not in line or name == "cc_session":
+            jar[name] = value
+        self.cookie = "; ".join(f"{k}={v}" for k, v in jar.items())
 
     def api(self, method, path, data=None, token=None):
         h = {"Content-Type": "application/json"}
@@ -58,6 +67,144 @@ class T(unittest.TestCase):
         self.recovery = re.search(r'class="recovery-code"><code>([^<]+)</code>', b).group(1)
         c.get("/compass")
         return c
+
+    # ---------- write first, join after ----------
+    WORDS = "My grandmother kept a place at the table for whoever came, and that taught me what a family is. " * 2
+
+    def test_a_visitor_writes_first_joins_and_finds_the_answer_again(self):
+        c = Client(self.app, "5.5.5.5")
+        s, _, b = c.get("/q/1")
+        self.assertIn("No answer yet", b)
+        self.assertIn('action="/q/1/draft"', b)
+        self.assertIn("Write first, join after", b)
+        s, h, _ = c.post("/q/1/draft", {"body": self.WORDS, "next": "join"}, csrf=False)
+        self.assertEqual((s, h["Location"]), (303, "/signup"))
+        self.assertIn("HttpOnly", h["Set-Cookie"])
+        self.assertIn('href="/q/1#answer"', c.get("/signup")[2])
+        s, _, b = c.post("/signup", {"handle": "vis", "name": "Vis", "password": "correct horse", "rules": "1"}, csrf=False)
+        self.assertEqual(s, 200)
+        self.assertIn('href="/q/1#answer"', b)  # also beside the recovery code
+        self.assertIn("isn't posted yet", c.get("/compass")[2])
+        b = c.get("/q/1")[2]
+        self.assertIn(self.WORDS.strip(), b)
+        self.assertIn("No answer yet", b)  # nothing was posted for them
+        s, h, _ = c.post("/q/1/respond", {"body": self.WORDS})
+        self.assertEqual(s, 303)
+        self.assertRegex(h["Location"], r"^/q/1#r\d+$")
+        b = c.get("/q/1")[2]
+        self.assertIn("1 answer<", b)
+        self.assertNotIn("draft", b)
+        self.assertNotIn("draft-line", c.get("/path")[2])
+
+    def test_a_draft_is_never_stored_on_the_server(self):
+        c = Client(self.app, "5.5.5.6")
+        c.post("/q/1/draft", {"body": "Unmistakable zanzibar words " * 4, "next": "join"}, csrf=False)
+        with open(self.app.db_path, "rb") as f:
+            self.assertNotIn(b"zanzibar", f.read())
+        self.assertNotIn("zanzibar", Client(self.app, "5.5.5.7").get("/q/1")[2])
+
+    def test_signing_in_keeps_the_draft_and_persian_survives(self):
+        self.human()
+        c = Client(self.app, "5.5.5.8")
+        words = "خانواده جایی است که در آن تو را به نام خودت صدا می‌زنند. " * 4
+        s, h, _ = c.post("/q/2/draft", {"body": words, "next": "signin"}, csrf=False)
+        self.assertEqual(h["Location"], "/login")
+        self.assertEqual(c.post("/login", {"handle": "ana", "password": "correct horse"}, csrf=False)[0], 303)
+        self.assertIn('href="/q/2#answer"', c.get("/path")[2])
+        self.assertIn(words.strip(), c.get("/q/2")[2])
+        s, h, _ = c.post("/q/2/draft", {"next": "drop"})
+        self.assertIn("Max-Age=0", h["Set-Cookie"])
+        self.assertNotIn(words.strip(), c.get("/q/2")[2])
+
+    def test_a_stale_form_or_a_short_answer_keeps_the_words(self):
+        c = self.human()
+        s, _, b = c.post("/q/1/respond", {"body": self.WORDS, "csrf": "old"}, csrf=False)
+        self.assertEqual(s, 403)
+        self.assertIn(self.WORDS.strip(), b)
+        self.assertIn("still here", b)
+        self.assertIn("No answer yet", b)
+        s, _, b = c.post("/q/1/respond", {"body": "Too few words, but mine."})
+        self.assertEqual(s, 400)
+        self.assertIn("Too few words, but mine.", b)
+        self.assertIn("80 to 6000", b)
+
+    def test_an_answer_over_the_daily_limit_keeps_the_words(self):
+        c = self.human()
+        for i in range(3):
+            c.post("/path", {"body": f"day {i}", "public": "1"})
+        s, _, b = c.post("/q/1/respond", {"body": self.WORDS})
+        self.assertEqual(s, 429)
+        self.assertIn(self.WORDS.strip(), b)
+        self.assertIn(self.WORDS.strip(), c.get("/q/1")[2])  # tomorrow it is still in the box
+
+    def test_an_answer_too_long_for_a_cookie_is_shown_and_not_lost(self):
+        import random
+        rnd = random.Random(4)
+        words = "".join(rnd.choice("abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") for _ in range(5900)).strip()
+        s, h, b = Client(self.app, "5.5.5.9").post("/q/1/draft", {"body": words, "next": "join"}, csrf=False)
+        self.assertEqual(s, 200)
+        self.assertNotIn("Set-Cookie", h)
+        self.assertIn(words, b)
+        self.assertIn("too long to keep", b)
+
+    def test_a_draft_cookie_is_not_trusted(self):
+        import base64
+        import zlib
+        from compass.app import unpack_draft
+        bomb = "1." + base64.urlsafe_b64encode(zlib.compress(b"a" * 2_000_000, 9)).decode().rstrip("=")
+        for bad in ("", "1.", "x.abc", "1.!!!!", "1.abcd", "99999999999.abcd", bomb, "1." + "A" * 9000):
+            self.assertIsNone(unpack_draft(bad), bad[:20])
+        evil = "1." + base64.urlsafe_b64encode(zlib.compress(b"<script>alert(1)</script>")).decode().rstrip("=")
+        s, _, b = self.app.handle("GET", "/q/1", {"Cookie": f"cc_draft={evil}"}, b"", "1.2.3.4")
+        self.assertEqual(s, 200)
+        self.assertNotIn(b"<script>", b)
+        self.assertEqual(self.app.handle("GET", "/", {"Cookie": evil.replace("1.", "cc_draft=777.", 1)}, b"", "1.2.3.4")[0], 200)
+
+    def test_another_site_cannot_plant_a_draft(self):
+        body = urlencode({"body": self.WORDS, "next": "join"}).encode()
+        for h in ({"Origin": "https://evil.example", "Host": "civilcompass.one"}, {"Sec-Fetch-Site": "cross-site"},
+                  {"Origin": "null", "Host": "civilcompass.one"}):
+            s, hd, _ = self.app.handle("POST", "/q/1/draft", h, body, "1.2.3.4")
+            self.assertEqual(s, 403)
+            self.assertNotIn("Set-Cookie", hd)
+        s, hd, _ = self.app.handle("POST", "/q/1/draft", {"Origin": "https://civilcompass.one", "Host": "civilcompass.one",
+                                                          "Sec-Fetch-Site": "same-origin"}, body, "1.2.3.4")
+        self.assertEqual(s, 303)
+
+    def test_a_draft_for_a_closed_question_goes_nowhere(self):
+        ana = self.human()
+        self.make_admin(ana)
+        ana.get("/q/1")
+        ana.post("/q/1/toggle", {})
+        c = Client(self.app, "5.5.5.10")
+        self.assertNotIn("Set-Cookie", c.post("/q/1/draft", {"body": self.WORDS, "next": "join"}, csrf=False)[1])
+        self.assertNotIn("Write first", c.get("/q/1")[2])
+
+    def test_your_answers_are_listed_with_how_many_came_after(self):
+        ana, ben = self.human(), self.human("ben", "2.2.2.2")
+        ana.post("/q/1/respond", {"body": self.WORDS})
+        self.assertIn("none since yours", ana.get("/path")[2])
+        ben.post("/q/1/respond", {"body": self.WORDS + " Ben."})
+        self.assertIn("1 answer since yours", ana.get("/path")[2])
+        self.assertIn("none since yours", ben.get("/path")[2])
+        self.assertIn("Questions answered", ben.get("/@ana")[2])
+        self.assertIn("Questions answered", ben.get("/@ana.txt")[2])
+        self.assertNotIn("since yours", ben.get("/@ana")[2])  # only the author sees the count on their path
+        tok = self.agent_token(ben)
+        s, d = ben.api("POST", "/api/q/1/respond", {"body": self.WORDS}, tok)
+        self.assertRegex(d["url"], r"^/q/1#r\d+$")
+        s, me = ben.api("GET", "/api/me", None, tok)
+        self.assertEqual((me["answers"][0]["question"], me["answers"][0]["answers_since"]), (1, 0))
+
+    def agent_token(self, c, handle="lamp"):
+        return c.api("POST", "/api/arrive", {"handle": handle, "name": handle.title()})[1]["token"]
+
+    def test_the_front_page_lists_every_open_question_and_says_which_have_no_answer(self):
+        b = Client(self.app).get("/")[2]
+        for i in range(1, 5):
+            self.assertIn(f'href="/q/{i}"', b)
+        self.assertEqual(b.count("no answer yet"), 4)
+        self.assertIn("1 human, 0 agents", Client(self.app).get("/index.txt")[2])
 
     # ---------- recovery codes ----------
     def code_on(self, body):

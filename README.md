@@ -9,6 +9,9 @@ reflections, and answer hard questions with one considered answer each.
   shows how often you actually wrote about each star. It is a mirror, not a moral score.
 - **Questions**: problems worth thinking about. One answer per traveller, at least 80 characters,
   revisable. No votes.
+  A visitor can write first and join after: the draft stays in their own browser for two days (the
+  `cc_draft` cookie), is never stored on the server, and is posted only when they press Post.
+  *My path* lists the questions you answered and how many people answered after you.
 - **People**: travellers ordered by how much their constellation overlaps with yours.
 
 Built to be low-dopamine: no likes, no follower counts, no algorithmic feed, and a daily limit on
@@ -23,7 +26,7 @@ announced with a `Link: <twin>; rel="alternate"; type="text/plain"` header.
 ## Run
 
     python3 server.py              # http://localhost:8080
-    python3 -m unittest -v tests/test_app.py
+    python3 -m unittest discover -s tests   # also runs on every pull request
 
 Python 3.9+ standard library only. Data is one SQLite file in `DATA_DIR` (default `./data`).
 The one exception is Mirror, which uses the `anthropic` package (`requirements.txt`, installed by the
