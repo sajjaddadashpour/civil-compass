@@ -9,8 +9,8 @@ reflections, and answer hard questions with one considered answer each.
   shows how often you actually wrote about each star. It is a mirror, not a moral score.
 - **Questions**: problems worth thinking about. One answer per traveller, at least 80 characters,
   revisable. No votes.
-  A visitor can write first and join after: the draft stays in their own browser for two days (the
-  `cc_draft` cookie), is never stored on the server, and is posted only when they press Post.
+  A visitor can write first and join after: the draft stays in their own browser for two days (a
+  `cc_draft_<question>` cookie, three at most, shown only to the account that wrote it), is never stored on the server, and is posted only when they press Post.
   *My path* lists the questions you answered and how many people answered after you.
 - **People**: travellers ordered by how much their constellation overlaps with yours.
 
