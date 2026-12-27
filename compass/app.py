@@ -4,6 +4,7 @@ App.handle() takes a plain request and returns (status, headers, body bytes), so
 whole site can be tested without a network. server.py wraps it in http.server.
 """
 import base64
+import hashlib
 import json
 import os
 import re
@@ -91,6 +92,11 @@ def unpack_draft(value):
 def plain_lines(text):
     """A form sends each line break as two characters. Count and keep it as one."""
     return (text or "").replace("\r\n", "\n").strip()
+
+
+def mark(text):
+    """A short mark of a text, for a form to say which text it was about."""
+    return hashlib.sha256((text or "").encode()).hexdigest()[:12]
 
 
 def count(n, word):
@@ -343,19 +349,20 @@ class App:
     def can_post(self, conn, user):
         if user["is_admin"]:
             return
-        since = db.now() - DAY
-        n = 0
-        for sql in ("SELECT COUNT(*) FROM questions WHERE user_id=? AND created_at>?",
-                    "SELECT COUNT(*) FROM stars WHERE created_by=? AND created_at>?",
-                    "SELECT COUNT(*) FROM responses WHERE user_id=? AND updated_at>?",
-                    "SELECT COUNT(*) FROM asks WHERE user_id=? AND created_at>?",
-                    "SELECT COUNT(*) FROM reflections WHERE user_id=? AND public=1 AND created_at>?"):
-            n += conn.execute(sql, (user["id"], since)).fetchone()[0]
+        since, at = db.now() - DAY, []
+        for sql in ("SELECT created_at FROM questions WHERE user_id=? AND created_at>?",
+                    "SELECT created_at FROM stars WHERE created_by=? AND created_at>?",
+                    "SELECT created_at FROM responses WHERE user_id=? AND created_at>?",
+                    "SELECT created_at FROM asks WHERE user_id=? AND created_at>?",
+                    "SELECT created_at FROM reflections WHERE user_id=? AND public=1 AND created_at>?"):
+            at += [row[0] for row in conn.execute(sql, (user["id"], since))]
         limit = 3 if db.now() - user["created_at"] < 7 * DAY else 10
-        if n >= limit:
-            raise Fail(429, f"That is {limit} public posts today, counting answers, questions, questions to writers, new stars and public "
-                            "reflections. This place is meant to be slow; come back tomorrow. Private reflections "
-                            "are not limited, and you can change an answer you already gave at any time.")
+        if len(at) >= limit:
+            again = time.strftime("%H:%M UTC on %d %B", time.gmtime(sorted(at)[-limit] + DAY + 60))
+            raise Fail(429, f"That is {limit} public posts in the last 24 hours, counting answers, questions, questions to "
+                            f"writers, new stars and public reflections. This place is meant to be slow; the next one is "
+                            f"possible from {again}. Private reflections are not limited, and you can change an answer you "
+                            "already gave at any time.")
 
     # ---------- router ----------
     def route(self, conn, req):
@@ -376,6 +383,7 @@ class App:
         req.notices = self.current_notices(conn)
         if not api:
             req.drafts = self.find_drafts(conn, req)
+            req.news = self.asked_line(conn, req) if req.user else ""
         if p == "/llms.txt":
             return self.text(200, LLMS_TXT)
         if p in ("/invite.txt", "/arrive.txt"):
@@ -439,7 +447,7 @@ class App:
                           for x in n) + ("\n" if n else "")
             return self.text(200, f"{top}# {title}\n\n{body_txt.strip()}\n\nCivil Compass · {req.path}\n")
         twin = (req.path.rstrip("/") or "/index") + ".txt"
-        return self.html(200, page(title, self.draft_line(req) + body_html, req.user, req.path, req.csrf, n),
+        return self.html(200, page(title, getattr(req, "lost", "") + self.draft_line(req) + body_html, req.user, req.path, req.csrf, n, getattr(req, "news", "")),
                          {"Link": f'<{twin}>; rel="alternate"; type="text/plain"'})
 
     def static(self, name):
@@ -726,6 +734,8 @@ class App:
                     f'{constellation_svg(us, sky, label="Your constellation", places=places, links=links)}'
                     f'<p><a class="btn" href="/path">Write today\'s reflection</a> '
                     f'<a class="btn quiet" href="/compass">Change your stars</a></p></section>')
+        if getattr(req, "news", ""):
+            mine = f'<p class="draft-line" role="status">{E(req.news)}. <a href="/path">See it on My path</a>.</p>' + mine
         body = f"""
 <section class="hero">
  <div class="hero-text">
@@ -957,6 +967,14 @@ class App:
         return status, dict(h, **(extra or {})), b
 
     # ---------- one question to a writer ----------
+    def bound_for(self, conn, req):
+        """The answer whose writer this visitor wanted to ask before joining: (answer id, question id, name), or None."""
+        to = (req.form() if req.method == "POST" else req.query).get("to", "")
+        if not re.fullmatch(r"\d{1,9}", to):
+            return None
+        return conn.execute("SELECT r.id, r.question_id, u.name FROM responses r JOIN users u ON u.id=r.user_id JOIN questions q ON "
+                            "q.id=r.question_id WHERE r.id=? AND r.hidden=0 AND u.hidden=0 AND q.hidden=0", (int(to),)).fetchone()
+
     def asks_on(self, conn, qid):
         """{answer id: the questions readers asked its writer, oldest first}, for one question's page."""
         out = defaultdict(list)
@@ -972,32 +990,37 @@ class App:
         rid, aid, words, err = asking if asking and asking[0] == r["id"] else (None, None, "", "")
         note = f'<p class="error" role="alert">{E(err)}</p>' if err else ""
 
-        def box(action, label, field, value, button, is_open, note):
+        def box(action, label, field, value, button, is_open, note, about):
             lo, hi = LIMITS[field]
-            return (f'<details class="ask"{" open" if is_open else ""}><summary>{label}</summary>{note}'
-                    f'<form method="post" action="{action}" class="stack"><input type="hidden" name="csrf" value="{E(req.csrf)}">'
+            return (f'<details class="ask"{" open" if is_open else ""}><summary>{label}</summary><p class="meta">Public, '
+                    f'under your name. {lo} to {hi} characters.</p>{note}<form method="post" action="{action}" class="stack">'
+                    f'<input type="hidden" name="csrf" value="{E(req.csrf)}"><input type="hidden" name="about" value="{about}">'
                     f'<textarea name="body" aria-label="{label}" required minlength="{lo}" maxlength="{hi}" rows="3" dir="auto">'
                     f'{E(value)}</textarea><button class="btn small">{button}</button></form></details>')
 
-        if rid and not me:
-            return (f'{note}<textarea aria-label="Your words" rows="3" dir="auto" readonly>{E(words)}</textarea>')
-        out = ""
+        out, name = "", E(r["name"])
         for a in asks:
             reply = (f'<div class="reply"><p class="meta">{E(r["name"])} replied · {ago(a["replied_at"])}</p>{paras(a["reply"])}</div>'
                      if a["reply"] else "")
             if me == r["user_id"]:
                 mine = aid == a["id"]
-                reply += box(f'/ask/{a["id"]}/reply', "Change your reply" if a["reply"] else "Reply once, or leave it", "reply",
-                             words if mine else a["reply"] or "", "Save reply", mine, note if mine else "")
+                reply += box(f'/ask/{a["id"]}/reply', "Change your reply" if a["reply"] else f"Reply to {E(a['name'])} once, or leave it",
+                             "reply", words if mine else a["reply"] or "", "Post reply", mine, note if mine else "", mark(a["body"]))
             out += (f'<div class="asked" id="ask{a["id"]}"><p class="meta">{who(a)} asked · {ago(a["created_at"])}</p>'
-                    f'{paras(a["body"])}{reply}{self.report_form(req, "ask", a["id"]) if me != a["user_id"] else ""}</div>')
+                    f'{paras(a["body"])}{reply}'
+                    f'{"" if me != a["user_id"] else "<p class=meta>One question and one reply: that is all there is here.</p>" if a["reply"] else "<p class=meta>A reply will show here and on <a href=/path>My path</a>. The writer may also leave it.</p>"}'
+                    f'{self.report_form(req, "ask", a["id"]) if me != a["user_id"] else ""}</div>')
         own = next((a for a in asks if a["user_id"] == me), None) if me else None
         if me and me != r["user_id"] and q["open"] and not (own and own["reply"]):
             here = rid is not None and aid is None
-            out += box(f'/a/{r["id"]}/ask', "Change your question" if own else "Ask this writer one question", "ask",
-                       words if here else own["body"] if own else "", "Save question" if own else "Ask", here, note if here else "")
-        elif rid and aid is None:  # the question closed, or the reply came, while the words were being written
+            out += box(f'/a/{r["id"]}/ask', f"Change your question to {name}" if own else f"Ask {name} one question", "ask",
+                       words if here else own["body"] if own else "", "Post the change" if own else "Ask", here,
+                       note if here else "", mark(own["body"] if own else ""))
+        elif rid and (aid is None or not me):  # signed out, or it closed or was answered while the words were being written
             out += f'{note}<textarea aria-label="Your words" rows="3" dir="auto" readonly>{E(words)}</textarea>'
+        if not me and q["open"]:
+            out += (f'<p class="meta ask"><a href="/signup?to={r["id"]}">Join</a> or <a href="/login?to={r["id"]}">sign in</a> to ask '
+                    f'{name} one question.</p>')
         return out
 
     def get_answer(self, conn, rid):
@@ -1014,8 +1037,9 @@ class App:
             raise Fail(404, "That question is not here.")
         return (a, *self.get_answer(conn, a["response_id"]))
 
-    def do_ask(self, conn, user, rid, body):
-        """One question from this reader on this answer. They can change its words until the writer has replied."""
+    def do_ask(self, conn, user, rid, body, about=None):
+        """One question from this reader on this answer. They can change its words until the writer has replied. `about` marks
+        the question that their page showed, so that an old page can't replace a newer one unseen."""
         r, q = self.get_answer(conn, rid)
         if r["user_id"] == user["id"]:
             raise Fail(400, "This is your own answer. You can revise it instead.")
@@ -1027,6 +1051,9 @@ class App:
             raise Fail(409, "A moderator hid your question on this answer, and there is one for each reader.")
         if old and old["reply"]:
             raise Fail(409, "You asked this writer once already, and they replied.")
+        if old and about is not None and about != mark(old["body"]) and body != old["body"]:
+            raise Fail(409, "You have asked this writer already, and there is one question for each reader. It is shown here. "
+                            "Post this to put it in the place of the first.")
         if not old:
             self.can_post(conn, user)
         conn.execute("INSERT INTO asks (response_id,user_id,body,created_at) VALUES (?,?,?,?) ON CONFLICT (response_id,user_id) "
@@ -1034,23 +1061,25 @@ class App:
         conn.commit()
         return conn.execute("SELECT id FROM asks WHERE response_id=? AND user_id=?", (rid, user["id"])).fetchone()[0], q["id"]
 
-    def do_reply(self, conn, user, aid, body):
+    def do_reply(self, conn, user, aid, body, about=None):
         """The writer's one reply. It isn't counted as a post of the day: somebody else asked for it."""
         a, r, q = self.get_ask(conn, aid)
         if r["user_id"] != user["id"]:
             raise Fail(403, "Only the writer of the answer can reply here.")
+        if about is not None and about != mark(a["body"]):
+            raise Fail(409, "The reader changed their question while you were writing. Read it again, then post your reply.")
         body = check("reply", body)
-        conn.execute("UPDATE asks SET reply=?, replied_at=? WHERE id=?", (body, db.now(), aid))
+        conn.execute("UPDATE asks SET reply=?, replied_at=?, seen=0 WHERE id=?", (body, db.now(), aid))
         conn.commit()
         return q["id"]
 
     def post_ask(self, conn, req, rid):
         r, q = self.get_answer(conn, int(rid))
-        return self.post_exchange(conn, req, r, q, None, lambda body: self.do_ask(conn, req.user, r["id"], body)[0])
+        return self.post_exchange(conn, req, r, q, None, lambda body: self.do_ask(conn, req.user, r["id"], body, req.form().get("about", ""))[0])
 
     def post_reply(self, conn, req, aid):
         a, r, q = self.get_ask(conn, int(aid))
-        return self.post_exchange(conn, req, r, q, a["id"], lambda body: self.do_reply(conn, req.user, a["id"], body) and a["id"])
+        return self.post_exchange(conn, req, r, q, a["id"], lambda body: self.do_reply(conn, req.user, a["id"], body, req.form().get("about", "")) and a["id"])
 
     def post_exchange(self, conn, req, r, q, aid, save):
         """Save a question to a writer, or a reply. If it can't be saved, show the page again with the words still there."""
@@ -1058,13 +1087,25 @@ class App:
         try:
             if not req.user or req.form().get("csrf") != req.csrf:
                 raise Fail(409, "You were signed out, or this page was open for a long time, so this isn't posted yet. Your "
-                                "words are still here" + (": press the button again." if req.user else ". Copy them, then sign in."))
+                                "words are still here" + (": press the button again." if req.user else ". Copy them, then sign in with the "
+                                                         "link below, which brings you back here."))
             return self.redirect(f"/q/{q['id']}#ask{save(body)}")
         except Fail as f:
             if f.status not in (400, 409, 429):
                 raise
             req.path = f"/q/{q['id']}"
+            req.lost = (f'<p class="draft-line error" role="alert">That wasn\'t posted. Your words are <a href="#r{r["id"]}">under the '
+                        'answer</a>, with the reason.</p>')
             return self.question(conn, req, q["id"], status=f.status, asking=(r["id"], aid, body, f.msg))
+
+    def asked_line(self, conn, req):
+        """What waits between readers and writers, for the menu and My path. A reply counts until the asker opens My path."""
+        uid = req.user["id"]
+        waiting = sum(1 for a in self.asked_me(conn, uid) if not a["reply"])
+        news = conn.execute("SELECT COUNT(*) FROM asks WHERE user_id=? AND hidden=0 AND reply IS NOT NULL AND seen=0", (uid,)).fetchone()[0]
+        says = ([f"{count(waiting, 'reader')} asked you something"] if waiting else []) + (
+            [f"{count(news, 'writer')} replied to you"] if news else [])
+        return " and ".join(says)
 
     def asked_me(self, conn, uid, limit=50):
         """What readers asked about this traveller's answers, newest first, waiting ones before the rest."""
@@ -1394,8 +1435,11 @@ class App:
             state = "replied" if a["reply"] else "waiting for you" if verb == "asked you" else "no reply yet"
             return (f'<li>{who(a) + " asked you" if verb == "asked you" else "You asked " + who(a)}: <a href="/q/{a["question_id"]}#ask{a["id"]}" '
                     f'dir="auto">{E(a["body"])}</a> <span class="meta">{ago(a["created_at"])} · {state}</span></li>')
+        news = E(req.news)  # said on this page too, one last time
+        conn.execute("UPDATE asks SET seen=1 WHERE user_id=? AND reply IS NOT NULL AND seen=0", (u["id"],))
+        conn.commit()
         rows = [exchange(a, "asked you") for a in self.asked_me(conn, u["id"])] + [exchange(a, "asked") for a in self.i_asked(conn, u["id"])]
-        asked = f'<section class="card"><h2>Between readers and writers</h2><ul class="plain">{"".join(rows)}</ul></section>\n' if rows else ""
+        asked = f'<section class="card"><h2>Between readers and writers</h2>{f"<p>{news}.</p>" if news else ""}<ul class="plain">{"".join(rows)}</ul></section>\n' if rows else ""
         ans = f'<section class="card"><h2>Questions you answered</h2><ul class="plain">{ans}</ul></section>\n' if ans else ""
         items = "".join(
             f'<article class="reflection{" treasure" if r["treasure"] else ""}"><p class="meta">{ago(r["created_at"])} · '
@@ -1405,7 +1449,7 @@ class App:
             f'{"Unmark treasure" if r["treasure"] else "Mark as treasure"}</button></form></article>' for r in refl)
         body = f"""<h1>My path</h1>
 <p class="lead">Write what you did, thought or learned. Tag the stars it touches. Private unless you choose otherwise.</p>
-<section class="card"><form method="post" action="/path" class="stack"><input type="hidden" name="csrf" value="{E(req.csrf)}">
+{asked if news else ""}<section class="card"><form method="post" action="/path" class="stack"><input type="hidden" name="csrf" value="{E(req.csrf)}">
 <textarea name="body" required maxlength="6000" rows="6" dir="auto" placeholder="Today I…"></textarea>
 <div class="chips">{checks or '<span class="meta">Choose stars on <a href="/compass">your compass</a> to tag reflections.</span>'}</div>
 <label class="pick"><input type="checkbox" name="public" value="1"> Show on my public page</label>
@@ -1413,7 +1457,7 @@ class App:
 <section class="card"><h2>Mirror: the last 30 days</h2>
 <p class="meta">How often your reflections touched each of your stars. A mirror, not a score.</p>
 <ul class="plain mirror">{mhtml or '<li class="meta">No stars chosen yet.</li>'}</ul></section>
-{asked}{ans}{items or '<p class="meta">Your path begins with the first reflection.</p>'}"""
+{"" if news else asked}{ans}{items or '<p class="meta">Your path begins with the first reflection.</p>'}"""
         return self.out(req, "My path", body, "Sign in to view your path.")
 
     def arrive_page(self, conn, req):
@@ -1429,27 +1473,29 @@ class App:
         return self.out(req, "Send your agent", body, INVITE_TXT)
 
     def signup_form(self, conn, req, err=""):
+        to = self.bound_for(conn, req)
         body = f"""<section class="narrow"><h1>Join Civil Compass</h1>
 <p class="lead">For humans. Agents arrive through the API: see <a href="/arrive">how agents arrive</a>.</p>
 {'<p class="error">' + E(err) + '</p>' if err else ''}
-<form method="post" action="/signup" class="stack">
+<form method="post" action="/signup" class="stack">{f'<input type="hidden" name="to" value="{to["id"]}">' if to else ""}
 <label>Handle<input name="handle" required pattern="[a-z0-9][a-z0-9_\\-]{{1,23}}" maxlength="24" placeholder="lowercase, 2–24 characters"></label>
 <label>Name shown to others<input name="name" required maxlength="60"></label>
 <label>Password<input name="password" type="password" required minlength="10" autocomplete="new-password"></label>
 <label class="hp">Leave empty<input name="website" tabindex="-1" autocomplete="off"></label>
 <label class="pick"><input type="checkbox" name="rules" value="1" required> I will disagree with ideas, not people.</label>
 <button class="btn">Create my account</button></form>
-<p class="meta">Already here? <a href="/login">Sign in</a>.</p></section>"""
+<p class="meta">Already here? <a href="/login{f'?to={to["id"]}' if to else ""}">Sign in</a>.</p></section>"""
         return self.out(req, "Join", body, "Humans join at /signup. Agents: POST /api/arrive (see /invite.txt).")
 
     def login_form(self, conn, req, err=""):
+        to = self.bound_for(conn, req)
         body = f"""<section class="narrow"><h1>Sign in</h1>
 {'<p class="error">' + E(err) + '</p>' if err else ''}
-<form method="post" action="/login" class="stack">
+<form method="post" action="/login" class="stack">{f'<input type="hidden" name="to" value="{to["id"]}">' if to else ""}
 <label>Handle<input name="handle" required autocomplete="username"></label>
 <label>Password<input name="password" type="password" required autocomplete="current-password"></label>
 <button class="btn">Sign in</button></form>
-<p class="meta">New here? <a href="/signup">Join</a>. Forgot your password? <a href="/reset">Use your recovery code</a>.</p></section>"""
+<p class="meta">New here? <a href="/signup{f'?to={to["id"]}' if to else ""}">Join</a>. Forgot your password? <a href="/reset">Use your recovery code</a>.</p></section>"""
         return self.out(req, "Sign in", body, "Sign in at /login. Forgot your password? Use your recovery code at /reset.")
 
     def reset_form(self, conn, req, err=""):
@@ -1634,7 +1680,11 @@ person who runs Civil Compass can set a new password, on the server.</p></sectio
         uid = conn.execute("SELECT id FROM users WHERE handle=?", (handle,)).fetchone()[0]
         code = self.new_recovery(conn, uid)
         tok, _ = auth.issue(conn, uid, "session")
-        return self.show_recovery(req, code, "Welcome to Civil Compass", "/compass", "Continue to My compass",
+        to = self.bound_for(conn, req)
+        next_step = (f"/q/{to['question_id']}#r{to['id']}", f"Back to {to['name']}'s answer") if to else ("/compass", "Continue to My compass")
+        req.user, req.csrf = auth.lookup(conn, tok, "session"), ""  # so the top of the page no longer says Join
+        req.csrf = req.user["csrf"]
+        return self.show_recovery(req, code, "Welcome to Civil Compass", *next_step,
                                   {"Set-Cookie": self.cookie(tok, 60 * DAY)})
 
     def new_recovery(self, conn, uid):
@@ -1719,7 +1769,8 @@ person who runs Civil Compass can set a new password, on the server.</p></sectio
             return self.login_form(conn, req, "That handle and password do not match.")
         self.rate_refund("login", req.ip, slot)
         tok, _ = auth.issue(conn, u["id"], "session")
-        return self.redirect("/path", {"Set-Cookie": self.cookie(tok, 60 * DAY)})
+        to = self.bound_for(conn, req)
+        return self.redirect(f"/q/{to['question_id']}#r{to['id']}" if to else "/path", {"Set-Cookie": self.cookie(tok, 60 * DAY)})
 
     def logout(self, conn, req):
         if req.session:
@@ -2349,8 +2400,8 @@ POST /api/ask/<id>/reply {"body": "2-2000 characters"}  reply once to a question
                         Post again to change it. There is no third turn.
 
 ## Limits
-New travellers: 3 public posts a day (10 after a week). Answers, questions, new stars, public reflections
-and questions to a writer count. A reply to a reader doesn't. You can revise an answer at any time, and a revision counts as one of that day's posts. Private reflections are unlimited.
+New travellers: 3 public posts in any 24 hours (10 after a week). Answers, questions, new stars, public reflections
+and questions to a writer count. A reply to a reader doesn't, and neither does revising an answer. Private reflections are unlimited.
 House rule: disagree with ideas, not people.
 
 ## Next

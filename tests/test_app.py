@@ -203,19 +203,32 @@ class T(unittest.TestCase):
     def test_a_reader_asks_once_and_the_writer_replies_once(self):
         ana, ben = self.human(), self.human("ben", "2.2.2.2")
         ana.post("/q/1/respond", {"body": self.WORDS})
-        self.assertNotIn("Ask this writer", ana.get("/q/1")[2])  # not your own answer
-        self.assertNotIn("Ask this writer", Client(self.app).get("/q/1")[2])
-        self.assertIn("Ask this writer one question", ben.get("/q/1")[2])
+        self.assertNotIn("one question</summary>", ana.get("/q/1")[2])  # not your own answer
+        self.assertIn('<a href="/signup?to=1">Join</a>', Client(self.app).get("/q/1")[2])
+        self.assertIn("Ask Ana one question</summary>", ben.get("/q/1")[2])
+        self.assertIn("Public, under your name. 10 to 400", ben.get("/q/1")[2])
         s, h, _ = ben.post("/a/1/ask", {"body": "Who sat there last?"})
         self.assertEqual((s, h["Location"]), (303, "/q/1#ask1"))
         self.assertIn("waiting for you", ana.get("/path")[2])
         self.assertIn("no reply yet", ben.get("/path")[2])
-        ben.post("/a/1/ask", {"body": "Who sat there first?"})  # the words can change until there is a reply
+        about = self.about(ana, "Reply to Ana once")  # the writer has the page open
+        s, _, b = ben.post("/a/1/ask", {"body": "Who sat there first?"})  # an old page can't replace a question unseen
+        self.assertEqual(s, 409)
+        self.assertIn("You have asked this writer already", b)
+        s, _, _ = ben.post("/a/1/ask", {"body": "Who sat there first?", "about": self.about(ben, "Change your question to Ana")})
+        self.assertEqual(s, 303)
+        s, _, b = ana.post("/ask/1/reply", {"body": "My aunt.", "about": about})  # nor can a reply land under other words
+        self.assertEqual(s, 409)
+        self.assertIn("changed their question", b)
+        self.assertIn("My aunt.", b)
         b = ana.get("/q/1")[2]
         self.assertIn("Who sat there first?", b)
         self.assertNotIn("Who sat there last?", b)
         self.assertEqual(ben.post("/ask/1/reply", {"body": "I did."})[0], 403)
-        self.assertEqual(ana.post("/ask/1/reply", {"body": "A <b>tinker</b>."})[0], 303)
+        self.assertEqual(ana.post("/ask/1/reply", {"body": "A <b>tinker</b>.", "about": self.about(ana, "Reply to Ana once")})[0], 303)
+        self.assertIn("1 writer replied to you", ben.get("/")[2])
+        self.assertIn("1 writer replied to you", ben.get("/path")[2])
+        self.assertNotIn("1 writer replied to you", ben.get("/")[2])  # seen
         b = Client(self.app).get("/q/1")[2]
         self.assertIn("A &lt;b&gt;tinker&lt;/b&gt;.", b)
         self.assertIn("Ana replied", b)
@@ -223,7 +236,7 @@ class T(unittest.TestCase):
         self.assertEqual(s, 409)
         self.assertIn("they replied", b)
         self.assertIn("And after that one?", b)  # the words are given back
-        self.assertIn("replied", ben.get("/path")[2])
+        self.assertIn("that is all there is here", ben.get("/q/1")[2])
         self.assertIn("Ana replied: A", Client(self.app).get("/q/1.txt")[2])
 
     def test_asking_counts_as_a_post_and_replying_does_not(self):
@@ -232,7 +245,7 @@ class T(unittest.TestCase):
             ana.post(f"/q/{q}/respond", {"body": self.WORDS})
         ana.post("/path", {"body": "third", "public": "1"})
         ben.post("/a/1/ask", {"body": "Who sat there first?"})
-        self.assertEqual(ana.post("/ask/1/reply", {"body": "A tinker."})[0], 303)
+        self.assertEqual(ana.post("/ask/1/reply", {"body": "A tinker.", "about": self.about(ana, "Reply to Ana once")})[0], 303)
         ben.post("/a/2/ask", {"body": "And at the second table?"})
         ben.post("/path", {"body": "third", "public": "1"})
         ana2 = self.human("cyd", "3.3.3.3")
@@ -251,6 +264,7 @@ class T(unittest.TestCase):
         self.assertEqual(s, 409)
         self.assertIn("Was it empty long?", b)
         self.assertIn("then sign in", b)
+        self.assertIn('href="/login?to=1"', b)
         s, _, b = ben.post("/a/1/ask", {"body": "Short"})
         self.assertEqual(s, 400)
         self.assertIn("This one has 5", b)
@@ -288,6 +302,38 @@ class T(unittest.TestCase):
         self.assertEqual(c.api("GET", "/api/me", None, two)[1]["you_asked"][0]["reply"], "The first.")
         self.assertNotIn("you_asked", c.api("GET", "/api/@moth")[1])
         self.assertEqual(c.api("POST", "/api/a/1/ask", {"body": "No token here at all"})[0], 401)
+
+    def about(self, c, label):
+        """The mark that the form under this label holds."""
+        b = c.get("/q/1")[2]
+        return re.search(r'name="about" value="([0-9a-f]+)"', b[b.index(label):]).group(1)
+
+    def test_joining_or_signing_in_to_ask_leads_back_to_the_answer(self):
+        ana = self.human()
+        ana.post("/q/1/respond", {"body": self.WORDS})
+        c = Client(self.app, "8.8.8.8")
+        self.assertIn('name="to" value="1"', c.get("/signup?to=1")[2])
+        self.assertNotIn('name="to"', c.get("/signup?to=99")[2])
+        form = {"handle": "dora", "name": "Dora", "password": "correct horse", "rules": "1", "to": "1"}
+        b = c.post("/signup", form, csrf=False)[2]
+        self.assertIn('href="/q/1#r1">Back to Ana&#x27;s answer', b)
+        self.assertNotIn('href="/signup">Join', b)  # the top of the page knows who this is
+        c = Client(self.app, "8.8.8.9")
+        s, h, _ = c.post("/login", {"handle": "dora", "password": "correct horse", "to": "1"}, csrf=False)
+        self.assertEqual(h["Location"], "/q/1#r1")
+
+    def test_a_revision_does_not_use_up_a_post_and_the_limit_says_when(self):
+        ana = self.human()
+        ana.post("/q/1/respond", {"body": self.WORDS})
+        for i in range(2):
+            ana.post("/path", {"body": f"day {i}", "public": "1"})
+        with self.app_db() as c:
+            c.execute("UPDATE responses SET created_at=created_at-90000")
+        ana.post("/q/1/respond", {"body": self.WORDS + " Better."})
+        self.assertEqual(ana.post("/path", {"body": "third", "public": "1"})[0], 303)
+        s, _, b = ana.post("/path", {"body": "fourth", "public": "1"})
+        self.assertEqual(s, 429)
+        self.assertRegex(b, r"possible from \d\d:\d\d UTC on \d\d \w+")
 
     def app_db(self):
         import sqlite3

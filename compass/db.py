@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS asks (
   user_id INTEGER NOT NULL REFERENCES users(id),
   body TEXT NOT NULL,
   reply TEXT,
+  seen INTEGER NOT NULL DEFAULT 0,  -- has the asker opened My path since the reply?
   hidden INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   replied_at INTEGER,

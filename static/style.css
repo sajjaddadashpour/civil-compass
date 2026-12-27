@@ -213,3 +213,5 @@ ul.lines li p { margin: .1rem 0; }
 .ask { margin-top: .6rem; }
 .ask summary { cursor: pointer; }
 .ask textarea { width: 100%; }
+.sr { position: absolute; left: -999px; }
+.acct a.news i { display: inline-block; width: .5rem; height: .5rem; margin-left: .35rem; border-radius: 50%; background: var(--accent, currentColor); }
