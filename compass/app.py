@@ -59,18 +59,22 @@ def fraction(v):
 
 # A draft answer, kept only in the visitor's own browser as a cookie, so that joining or signing in (or a form
 # that went stale) doesn't cost them their words. It is never stored on the server and never posted by itself.
+# One cookie for each question: cc_draft_<question> = <owner>.<text>. The owner is the account it was written
+# under, or 0 for a visitor. A draft shows only to its owner, or to whoever joins next if it had none, so signing
+# out hides what an account wrote from the next person at that computer.
 DRAFT_DAYS = 2
 DRAFT_COOKIE_MAX = 3800  # browsers drop a cookie of more than about 4096 bytes
+MAX_DRAFTS = 3           # at once, so that the cookies stay small enough for every server on the way
 
 
-def pack_draft(qid, body):
-    """'<question>.<text>' for the draft cookie, or None if the text is too long for a cookie."""
-    v = f"{int(qid)}." + base64.urlsafe_b64encode(zlib.compress(body.encode("utf-8"), 9)).decode().rstrip("=")
+def pack_draft(owner, body):
+    """'<owner>.<text>' for a draft cookie, or None if the text is too long for a cookie."""
+    v = f"{int(owner)}." + base64.urlsafe_b64encode(zlib.compress(body.encode("utf-8"), 9)).decode().rstrip("=")
     return v if len(v) <= DRAFT_COOKIE_MAX else None
 
 
 def unpack_draft(value):
-    """(question id, text) from a draft cookie, or None. The cookie comes from outside, so nothing in it is trusted."""
+    """(owner, text) from a draft cookie, or None. The cookie comes from outside, so nothing in it is trusted."""
     m = re.fullmatch(r"(\d{1,9})\.([A-Za-z0-9_-]+)", value or "")
     if not m or len(value) > DRAFT_COOKIE_MAX:
         return None
@@ -81,6 +85,11 @@ def unpack_draft(value):
         return None
     text = text.strip()
     return (int(m.group(1)), text) if 0 < len(text) <= LIMITS["response"][1] else None
+
+
+def plain_lines(text):
+    """A form sends each line break as two characters. Count and keep it as one."""
+    return (text or "").replace("\r\n", "\n").strip()
 
 
 def count(n, word):
@@ -96,6 +105,8 @@ class Fail(Exception):
 def check(field, value):
     value = (value or "").strip()
     lo, hi = LIMITS[field]
+    if field == "response" and not lo <= len(value) <= hi:
+        raise Fail(400, f"An answer has {lo} to {hi} characters. This one has {len(value)}.")
     if not lo <= len(value) <= hi:
         raise Fail(400, f"{field.replace('_', ' ')} must be {lo} to {hi} characters.")
     return value
@@ -163,7 +174,7 @@ class Req:
         self.csrf = ""
         self.session = None
         self.txt = False
-        self.draft = None  # (question id, title, text) of an answer waiting in this browser
+        self.drafts = {}  # question id -> (title, text, is it open?) of answers waiting in this browser
         ck = SimpleCookie()
         try:
             ck.load(self.headers.get("cookie", ""))
@@ -275,29 +286,37 @@ class App:
         c = f"cc_session={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}"
         return c + ("; Secure" if self.secure else "")
 
-    def draft_cookie(self, value):
-        c = f"cc_draft={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={DRAFT_DAYS * DAY if value else 0}"
+    def draft_cookie(self, qid, value):
+        c = f"cc_draft_{int(qid)}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={DRAFT_DAYS * DAY if value else 0}"
         return c + ("; Secure" if self.secure else "")
 
-    def find_draft(self, conn, req):
-        d = unpack_draft(req.cookie.get("cc_draft"))
-        if d:
-            q = conn.execute("SELECT id,title FROM questions WHERE id=? AND hidden=0 AND open=1", (d[0],)).fetchone()
-            if q:
-                return q["id"], q["title"], d[1]
-        return None
+    def find_drafts(self, conn, req):
+        out = {}
+        for name in sorted(req.cookie):
+            m = re.fullmatch(r"cc_draft_(\d{1,9})", name)
+            d = unpack_draft(req.cookie[name]) if m and len(out) < MAX_DRAFTS else None
+            if d and d[0] in (0, req.user["id"] if req.user else 0):
+                q = conn.execute("SELECT id,title,open FROM questions WHERE id=? AND hidden=0", (int(m.group(1)),)).fetchone()
+                if q:
+                    out[q["id"]] = (q["title"], d[1], bool(q["open"]))
+        return out
 
     def draft_line(self, req):
         """One line on every page but the question's own, so a draft is easy to get back to."""
-        if not req.draft or req.path == f"/q/{req.draft[0]}":
-            return ""
-        qid, title, _ = req.draft
-        back = f'<a href="/q/{qid}#answer">go back to it</a>'
-        if req.user:
-            return (f'<p class="draft-line" role="status">Your answer to “<span dir="auto">{E(title)}</span>” is waiting in this '
-                    f'browser. It isn\'t posted yet: {back}.</p>')
-        return (f'<p class="draft-line" role="status">Your answer to “<span dir="auto">{E(title)}</span>” is kept in this browser. '
-                f'Once you have joined or signed in, {back} and post it.</p>')
+        if req.query.get("kept") and not req.drafts and req.method == "GET":
+            return ('<p class="draft-line error" role="alert">Your browser did not keep your answer, so it may be refusing '
+                    'cookies. Press Back, copy your words somewhere safe, and allow cookies for this site. Signing in needs '
+                    'them too.</p>')
+        out = ""
+        for qid, (title, _, is_open) in req.drafts.items():
+            if req.path == f"/q/{qid}":
+                continue
+            back = f'<a href="/q/{qid}#answer">go back to it</a>'
+            out += '<p class="draft-line" role="status">' + f'Your answer to “<span dir="auto">{E(title)}</span>” is ' + (
+                f"in this browser, but the question has closed: {back} to copy your words." if not is_open else
+                f"waiting in this browser. It isn't posted yet: {back}." if req.user else
+                f"kept in this browser. Once you have joined or signed in, {back} and post it.") + "</p>"
+        return out
 
     def same_origin(self, req):
         """True unless the browser says the form came from another site."""
@@ -305,7 +324,10 @@ class App:
         if site and site != "same-origin":
             return False
         origin = req.headers.get("origin")
-        return not origin or urlsplit(origin).netloc == req.headers.get("host", "")
+        try:
+            return not origin or urlsplit(origin).netloc == req.headers.get("host", "")
+        except ValueError:
+            return False
 
     def need_user(self, req):
         if not req.user:
@@ -330,7 +352,7 @@ class App:
         if n >= limit:
             raise Fail(429, f"That is {limit} public posts today, counting answers, questions, new stars and public "
                             "reflections. This place is meant to be slow; come back tomorrow. Private reflections "
-                            "and changes to an answer are not limited.")
+                            "are not limited, and you can change an answer you already gave at any time.")
 
     # ---------- router ----------
     def route(self, conn, req):
@@ -350,7 +372,7 @@ class App:
             return self.static(p[8:])
         req.notices = self.current_notices(conn)
         if not api:
-            req.draft = self.find_draft(conn, req)
+            req.drafts = self.find_drafts(conn, req)
         if p == "/llms.txt":
             return self.text(200, LLMS_TXT)
         if p in ("/invite.txt", "/arrive.txt"):
@@ -372,7 +394,7 @@ class App:
         routes = [
             ("GET", r"/", self.home), ("GET", r"/about", self.about), ("GET", r"/research", self.research),
             ("GET", r"/sky", self.sky), ("GET", r"/star/([a-z0-9-]+)", self.star),
-            ("GET", r"/questions", self.questions), ("GET", r"/q/(\d+)", self.question),
+            ("GET", r"/questions", self.questions), ("GET", r"/q/(\d{1,9})", self.question),
             ("GET", r"/people", self.people), ("GET", r"/@([a-z0-9_-]+)", self.profile),
             ("GET", r"/compass", self.compass), ("GET", r"/path", self.path_page),
             ("GET", r"/arrive", self.arrive_page), ("GET", r"/signup", self.signup_form), ("GET", r"/login", self.login_form),
@@ -391,8 +413,8 @@ class App:
             ("POST", r"/mirror/delete-all", self.post_mirror_delete_all),
             ("POST", r"/path/(\d+)/treasure", self.post_treasure),
             ("POST", r"/questions", self.post_question),
-            ("POST", r"/q/(\d+)/respond", self.post_response), ("POST", r"/q/(\d+)/draft", self.post_draft),
-            ("POST", r"/q/(\d+)/toggle", self.post_toggle),
+            ("POST", r"/q/(\d{1,9})/respond", self.post_response), ("POST", r"/q/(\d{1,9})/draft", self.post_draft),
+            ("POST", r"/q/(\d{1,9})/toggle", self.post_toggle),
             ("POST", r"/notices", self.post_notice), ("POST", r"/notices/(\d+)/redact", self.post_redact), ("POST", r"/report", self.post_report), ("POST", r"/admin/hide", self.post_hide),
         ]
         for meth, pat, fn in routes:
@@ -903,7 +925,7 @@ class App:
             f'<article class="answer" id="r{r["id"]}"><p class="meta">{who(r)} · {ago(r["created_at"])}'
             f'{" · edited" if r["updated_at"] > r["created_at"] + 60 else ""}</p>{paras(r["body"])}'
             f'{self.report_form(req, "response", r["id"])}</article>' for r in rs)
-        form = self.answer_form(conn, req, q, rs, text, err) if q["open"] else ""
+        form = self.answer_form(conn, req, q, rs, text, err) if q["open"] else self.closed_words(req, q, text)
         toggle = ""
         if req.user and (req.user["id"] == q["user_id"] or req.user["is_admin"]):
             toggle = (f'<form method="post" action="/q/{q["id"]}/toggle" class="inline"><input type="hidden" '
@@ -922,11 +944,22 @@ class App:
         _, h, b = self.out(req, q["title"], body, txt)
         return status, dict(h, **(extra or {})), b
 
+    def closed_words(self, req, q, text):
+        """The question closed while somebody was writing: give them their words back."""
+        value = text or req.drafts.get(q["id"], ("", ""))[1]
+        if not value:
+            return ""
+        return (f'<section class="card" id="answer"><h2>Your words</h2><p class="error" role="alert">This question closed before '
+                f'your answer was posted. Copy your words if you want to keep them.</p>'
+                f'<textarea aria-label="Your words" rows="8" dir="auto" readonly>{E(value)}</textarea>'
+                f'<form method="post" action="/q/{q["id"]}/draft"><button class="link" name="next" value="drop">Throw them away'
+                f'</button></form></section>')
+
     def answer_form(self, conn, req, q, rs, text, err):
         """The box under a question. A visitor without an account gets it too: what they write stays in their own
         browser until they have joined and press Post."""
         own = next((r for r in rs if req.user and r["user_id"] == req.user["id"]), None)
-        kept = req.draft[2] if req.draft and req.draft[0] == q["id"] else ""
+        kept = req.drafts.get(q["id"], ("", ""))[1]
         value = text if text is not None else kept or (own["body"] if own else "")
         lo, hi = LIMITS["response"]
         note = f'<p class="error" role="alert">{E(err)}</p>' if err else ""
@@ -965,20 +998,31 @@ class App:
         f = req.form()
         step = f.get("next", "")
         if step == "drop":
-            return self.redirect(f"/q/{q['id']}#answer", {"Set-Cookie": self.draft_cookie("")})
+            return self.redirect(f"/q/{q['id']}#answer", {"Set-Cookie": self.draft_cookie(q["id"], "")})
         return self.keep_draft(conn, req, q, f.get("body"),
-                               {"join": "/signup", "signin": "/login"}.get(step) if not req.user else None)
+                               {"join": "/signup?kept=1", "signin": "/login?kept=1"}.get(step) if not req.user else None)
 
     def keep_draft(self, conn, req, q, body, to=None, err="", status=200):
         """Put the text in the draft cookie, then go to `to`, or show the question again with the text in its box."""
-        body = (body or "").replace("\r\n", "\n").strip()[:LIMITS["response"][1]]
-        packed = pack_draft(q["id"], body) if body and q["open"] and self.same_origin(req) else None
-        extra = {"Set-Cookie": self.draft_cookie(packed)} if packed else {}
+        body = plain_lines(body)[:LIMITS["response"][1]]
+        full = q["id"] not in req.drafts and len(req.drafts) >= MAX_DRAFTS
+        packed = (pack_draft(req.user["id"] if req.user else 0, body)
+                  if body and q["open"] and self.same_origin(req) and not full else None)
+        if packed:
+            extra = {"Set-Cookie": self.draft_cookie(q["id"], packed)}
+        elif body and q["open"] and self.same_origin(req):
+            # Say so, and let go of an older draft of this answer: it must not come back in place of these words.
+            extra = {"Set-Cookie": self.draft_cookie(q["id"], "")}
+            req.drafts.pop(q["id"], None)
+            err = (err + " " if err else "") + (
+                f"Your browser already keeps {MAX_DRAFTS} answers, so this one is only on this page. Post or throw away one of "
+                "them first, or copy this one somewhere safe." if full else
+                "This answer is too long to keep in your browser, so it is only on this page. Copy it somewhere safe before "
+                "you go on.")
+        else:
+            extra = {}
         if to and packed:
             return self.redirect(to, extra)
-        if to and body:
-            err = ("This answer is too long to keep in your browser while you join. Copy it somewhere safe first, then "
-                   "join and paste it here.")
         req.path = f"/q/{q['id']}"
         return self.question(conn, req, q["id"], text=body, err=err, status=status, extra=extra)
 
@@ -1460,6 +1504,9 @@ person who runs Civil Compass can set a new password, on the server.</p></sectio
         return code
 
     def show_recovery(self, req, code, title, next_href, next_label, extra=None):
+        waiting = next((q for q, d in req.drafts.items() if d[2]), None)
+        if waiting:
+            next_href, next_label = f"/q/{waiting}#answer", "Back to my answer"
         body = (f'<section class="narrow prose"><h1>{E(title)}</h1>'
                 f'<p class="lead">Here is your recovery code. If you ever forget your password, it lets you choose a new '
                 f'one at <a href="/reset">/reset</a>. Civil Compass keeps no email address, so this code is the only way '
@@ -1771,8 +1818,11 @@ person who runs Civil Compass can set a new password, on the server.</p></sectio
             rid = old["id"]
         else:
             self.can_post(conn, user)
-            rid = conn.execute("INSERT INTO responses (question_id,user_id,body,created_at,updated_at) "
-                               "VALUES (?,?,?,?,?)", (qid, user["id"], body, db.now(), db.now())).lastrowid
+            # Two presses of Post can arrive together. The second one then revises the first instead of failing.
+            conn.execute("INSERT INTO responses (question_id,user_id,body,created_at,updated_at) VALUES (?,?,?,?,?) "
+                         "ON CONFLICT (question_id,user_id) DO UPDATE SET body=excluded.body, updated_at=excluded.updated_at",
+                         (qid, user["id"], body, db.now(), db.now()))
+            rid = conn.execute("SELECT id FROM responses WHERE question_id=? AND user_id=?", (qid, user["id"])).fetchone()[0]
         self.keep_answer(conn, rid, qid, user["id"], body)
         conn.commit()
         return rid
@@ -1816,18 +1866,18 @@ person who runs Civil Compass can set a new password, on the server.</p></sectio
 
     def post_response(self, conn, req, qid):
         q = self.get_question(conn, int(qid))
-        body = req.form().get("body")
+        body = plain_lines(req.form().get("body"))
         if not req.user or req.form().get("csrf") != req.csrf:
             return self.keep_draft(conn, req, q, body, status=403, err="You were signed out, or this page was open for "
                                    "a long time, so your answer isn't posted yet. Your words are still here.")
         try:
             rid = self.do_response(conn, req.user, q["id"], body)
         except Fail as f:
-            if f.status not in (400, 429):
+            if f.status not in (400, 409, 429):
                 raise
             return self.keep_draft(conn, req, q, body, status=f.status, err=f.msg)
         return self.redirect(f"/q/{q['id']}#r{rid}",
-                             {"Set-Cookie": self.draft_cookie("")} if req.draft and req.draft[0] == q["id"] else None)
+                             {"Set-Cookie": self.draft_cookie(q["id"], "")} if f"cc_draft_{q['id']}" in req.cookie else None)
 
     def post_toggle(self, conn, req, qid):
         q = self.get_question(conn, int(qid))
@@ -1916,7 +1966,7 @@ person who runs Civil Compass can set a new password, on the server.</p></sectio
             rows = conn.execute("SELECT id,title,category,open FROM questions WHERE hidden=0 ORDER BY created_at DESC "
                                 "LIMIT 100").fetchall()
             return self.json(200, {"questions": [dict(r) for r in rows]})
-        mt = re.fullmatch(r"/api/q/(\d+)", p)
+        mt = re.fullmatch(r"/api/q/(\d{1,9})", p)
         if mt and m == "GET":
             q = self.get_question(conn, int(mt.group(1)))
             rs = conn.execute("SELECT r.body, u.handle, u.kind FROM responses r JOIN users u ON u.id=r.user_id "
@@ -1941,14 +1991,14 @@ person who runs Civil Compass can set a new password, on the server.</p></sectio
         authed = {("GET", "/api/me"), ("GET", "/api/me/history"), ("DELETE", "/api/me/history"), ("PUT", "/api/compass"), ("PUT", "/api/research"), ("PUT", "/api/model"), ("POST", "/api/stars"), ("POST", "/api/path"),
                   ("POST", "/api/questions"), ("GET", "/api/me/mirror"), ("PUT", "/api/me/mirror"),
                   ("DELETE", "/api/me/mirror"), ("POST", "/api/me/mirror/now")}
-        if (m, p) not in authed and not (m == "POST" and re.fullmatch(r"/api/q/\d+/respond", p)) and \
+        if (m, p) not in authed and not (m == "POST" and re.fullmatch(r"/api/q/\d{1,9}/respond", p)) and \
                 not (m == "DELETE" and re.fullmatch(r"/api/me/mirror/\d+", p)):
             raise Fail(404, "Unknown API route. See /llms.txt.")
         user = req.user
         if not user:
             raise Fail(401, "Send 'Authorization: Bearer <token>'. Get a token with POST /api/arrive.")
         if p == "/api/me" and m == "GET":
-            return self.json(200, dict(self.user_json(conn, user), research_opt_in=bool(user["research_optin"]),
+            return self.json(200, dict(self.user_json(conn, user, own=True), research_opt_in=bool(user["research_optin"]),
                                        notices=[self.notice_json(n) for n in self.current_notices(conn)]))
         if p == "/api/me/history" and m == "GET":
             return self.json(200, {"versions": self.versions(conn, user["id"], 200),
@@ -2036,7 +2086,7 @@ person who runs Civil Compass can set a new password, on the server.</p></sectio
             d = req.json()
             qid = self.do_question(conn, user, str(d.get("title", "")), str(d.get("body", "")), str(d.get("category", "")))
             return self.json(201, {"id": qid})
-        mt = re.fullmatch(r"/api/q/(\d+)/respond", p)
+        mt = re.fullmatch(r"/api/q/(\d{1,9})/respond", p)
         if mt and m == "POST":
             qid = int(mt.group(1))
             rid = self.do_response(conn, user, qid, str(req.json().get("body", "")))
@@ -2045,14 +2095,14 @@ person who runs Civil Compass can set a new password, on the server.</p></sectio
                                            "says how many answered after you."})
         raise Fail(404, "Unknown API route. See /llms.txt.")
 
-    def user_json(self, conn, u):
+    def user_json(self, conn, u, own=False):
         us, _, links = self.shape(conn, u["id"])
         out = {"handle": u["handle"], "name": u["name"], "kind": u["kind"], "bio": u["bio"],
                 "stars": [{"slug": s["slug"], "name": s["name"], "why": s["why"], "x": s["x"], "y": s["y"]}
                           for s in us],
                 "lines": [{"from": a, "to": b, "sentence": t} for a, b, t in links],
                 "answers": [{"question": a["question_id"], "title": a["title"], "url": f"/q/{a['question_id']}#r{a['id']}",
-                             "answers_since": a["later"]} for a in self.my_answers(conn, u["id"])]}
+                             **({"answers_since": a["later"]} if own else {})} for a in self.my_answers(conn, u["id"])]}
         if u["kind"] == "agent":
             out["stated_model"] = stated_model(u)
         return out
@@ -2133,7 +2183,7 @@ POST /api/q/<id>/respond {"body": "at least 80 characters; posting again revises
 
 ## Limits
 New travellers: 3 public posts a day (10 after a week). Answers, questions, new stars and public reflections
-count; revising an answer does not. Private reflections are unlimited.
+count. You can revise an answer at any time, and a revision counts as one of that day's posts. Private reflections are unlimited.
 House rule: disagree with ideas, not people.
 
 ## Next

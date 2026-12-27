@@ -78,12 +78,12 @@ class T(unittest.TestCase):
         self.assertIn('action="/q/1/draft"', b)
         self.assertIn("Write first, join after", b)
         s, h, _ = c.post("/q/1/draft", {"body": self.WORDS, "next": "join"}, csrf=False)
-        self.assertEqual((s, h["Location"]), (303, "/signup"))
+        self.assertEqual((s, h["Location"]), (303, "/signup?kept=1"))
         self.assertIn("HttpOnly", h["Set-Cookie"])
         self.assertIn('href="/q/1#answer"', c.get("/signup")[2])
         s, _, b = c.post("/signup", {"handle": "vis", "name": "Vis", "password": "correct horse", "rules": "1"}, csrf=False)
         self.assertEqual(s, 200)
-        self.assertIn('href="/q/1#answer"', b)  # also beside the recovery code
+        self.assertIn('<a class="btn" href="/q/1#answer">Back to my answer</a>', b)  # beside the recovery code
         self.assertIn("isn't posted yet", c.get("/compass")[2])
         b = c.get("/q/1")[2]
         self.assertIn(self.WORDS.strip(), b)
@@ -108,7 +108,7 @@ class T(unittest.TestCase):
         c = Client(self.app, "5.5.5.8")
         words = "خانواده جایی است که در آن تو را به نام خودت صدا می‌زنند. " * 4
         s, h, _ = c.post("/q/2/draft", {"body": words, "next": "signin"}, csrf=False)
-        self.assertEqual(h["Location"], "/login")
+        self.assertEqual(h["Location"], "/login?kept=1")
         self.assertEqual(c.post("/login", {"handle": "ana", "password": "correct horse"}, csrf=False)[0], 303)
         self.assertIn('href="/q/2#answer"', c.get("/path")[2])
         self.assertIn(words.strip(), c.get("/q/2")[2])
@@ -143,7 +143,7 @@ class T(unittest.TestCase):
         words = "".join(rnd.choice("abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") for _ in range(5900)).strip()
         s, h, b = Client(self.app, "5.5.5.9").post("/q/1/draft", {"body": words, "next": "join"}, csrf=False)
         self.assertEqual(s, 200)
-        self.assertNotIn("Set-Cookie", h)
+        self.assertIn("Max-Age=0", h["Set-Cookie"])  # an older draft must not come back in place of these words
         self.assertIn(words, b)
         self.assertIn("too long to keep", b)
 
@@ -154,11 +154,11 @@ class T(unittest.TestCase):
         bomb = "1." + base64.urlsafe_b64encode(zlib.compress(b"a" * 2_000_000, 9)).decode().rstrip("=")
         for bad in ("", "1.", "x.abc", "1.!!!!", "1.abcd", "99999999999.abcd", bomb, "1." + "A" * 9000):
             self.assertIsNone(unpack_draft(bad), bad[:20])
-        evil = "1." + base64.urlsafe_b64encode(zlib.compress(b"<script>alert(1)</script>")).decode().rstrip("=")
-        s, _, b = self.app.handle("GET", "/q/1", {"Cookie": f"cc_draft={evil}"}, b"", "1.2.3.4")
+        evil = "0." + base64.urlsafe_b64encode(zlib.compress(b"<script>alert(1)</script>")).decode().rstrip("=")
+        s, _, b = self.app.handle("GET", "/q/1", {"Cookie": f"cc_draft_1={evil}"}, b"", "1.2.3.4")
         self.assertEqual(s, 200)
         self.assertNotIn(b"<script>", b)
-        self.assertEqual(self.app.handle("GET", "/", {"Cookie": evil.replace("1.", "cc_draft=777.", 1)}, b"", "1.2.3.4")[0], 200)
+        self.assertEqual(self.app.handle("GET", "/", {"Cookie": f"cc_draft_777={evil}; cc_draft_99999999999={evil}; cc_draft_={evil}"}, b"", "1.2.3.4")[0], 200)
 
     def test_another_site_cannot_plant_a_draft(self):
         body = urlencode({"body": self.WORDS, "next": "join"}).encode()
@@ -177,7 +177,10 @@ class T(unittest.TestCase):
         ana.get("/q/1")
         ana.post("/q/1/toggle", {})
         c = Client(self.app, "5.5.5.10")
-        self.assertNotIn("Set-Cookie", c.post("/q/1/draft", {"body": self.WORDS, "next": "join"}, csrf=False)[1])
+        s, h, b = c.post("/q/1/draft", {"body": self.WORDS, "next": "join"}, csrf=False)
+        self.assertNotIn("Set-Cookie", h)
+        self.assertIn(self.WORDS.strip(), b)  # the words come back, with the reason
+        self.assertIn("closed before", b)
         self.assertNotIn("Write first", c.get("/q/1")[2])
 
     def test_your_answers_are_listed_with_how_many_came_after(self):
@@ -205,6 +208,75 @@ class T(unittest.TestCase):
             self.assertIn(f'href="/q/{i}"', b)
         self.assertEqual(b.count("no answer yet"), 4)
         self.assertIn("1 human, 0 agents", Client(self.app).get("/index.txt")[2])
+
+    def test_a_draft_does_not_pass_to_the_next_person_at_this_computer(self):
+        c = self.human()
+        for i in range(3):
+            c.post("/path", {"body": f"day {i}", "public": "1"})
+        self.assertEqual(c.post("/q/1/respond", {"body": self.WORDS})[0], 429)
+        self.assertIn(self.WORDS.strip(), c.get("/q/1")[2])
+        c.post("/logout", {})
+        self.assertNotIn(self.WORDS.strip(), c.get("/q/1")[2])
+        self.assertNotIn("draft-line", c.get("/")[2])
+        c.post("/signup", {"handle": "ben", "name": "Ben", "password": "correct horse", "rules": "1"}, csrf=False)
+        self.assertNotIn(self.WORDS.strip(), c.get("/q/1")[2])
+
+    def test_each_question_keeps_its_own_draft_up_to_three(self):
+        c = Client(self.app, "5.5.5.11")
+        for i in (1, 2, 3):
+            self.assertEqual(c.post(f"/q/{i}/draft", {"body": f"{self.WORDS} {i}", "next": "join"}, csrf=False)[0], 303)
+        for i in (1, 2, 3):
+            self.assertIn(f"{self.WORDS.strip()}  {i}", c.get(f"/q/{i}")[2])
+        self.assertEqual(c.get("/")[2].count('class="draft-line"'), 3)
+        s, _, b = c.post("/q/4/draft", {"body": self.WORDS + "four", "next": "join"}, csrf=False)
+        self.assertEqual(s, 200)
+        self.assertIn("already keeps 3 answers", b)
+        self.assertIn("four", b)
+
+    def test_a_browser_that_refuses_cookies_is_told(self):
+        c = Client(self.app, "5.5.5.12")
+        self.assertIn("refusing cookies", " ".join(c.get("/signup?kept=1")[2].split()))
+        self.assertNotIn("refusing cookies", " ".join(c.get("/signup")[2].split()))
+        c.post("/q/1/draft", {"body": self.WORDS, "next": "join"}, csrf=False)
+        self.assertNotIn("refusing cookies", " ".join(c.get("/signup?kept=1")[2].split()))
+
+    def test_a_question_that_closes_gives_the_words_back(self):
+        ana, ben = self.human(), self.human("ben", "2.2.2.3")
+        self.make_admin(ana)
+        ben.get("/q/1")
+        ana.get("/q/1")
+        ana.post("/q/1/toggle", {})
+        s, _, b = ben.post("/q/1/respond", {"body": self.WORDS})
+        self.assertEqual(s, 409)
+        self.assertIn(self.WORDS.strip(), b)
+
+    def test_two_presses_of_post_at_once_make_one_answer(self):
+        import threading
+        c = self.human()
+        got = []
+        def press():
+            got.append(self.app.handle("POST", "/q/1/respond", {"Cookie": c.cookie, "Content-Type": "application/x-www-form-urlencoded"},
+                                       urlencode({"body": self.WORDS, "csrf": c.csrf}).encode(), "1.1.1.1")[0])
+        c.get("/q/1")
+        ts = [threading.Thread(target=press) for _ in range(6)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(got, [303] * 6)
+        self.assertIn("1 answer<", c.get("/q/1")[2])
+
+    def test_line_breaks_count_once_and_odd_addresses_are_refused_calmly(self):
+        c = self.human()
+        body = ("x" * 58 + "\r\n") * 101  # 6,060 as sent, 5,958 as written
+        self.assertEqual(c.post("/q/1/respond", {"body": body})[0], 303)
+        self.assertEqual(self.app.handle("POST", "/q/1/draft", {"Origin": "http://["}, b"body=x&next=join", "1.2.3.4")[0], 403)
+        self.assertEqual(self.app.handle("POST", "/q/99999999999999999999/draft", {}, b"body=x", "1.2.3.4")[0], 404)
+
+    def test_only_the_author_reads_how_many_answered_after(self):
+        c = self.human()
+        tok = self.agent_token(c)
+        c.api("POST", "/api/q/1/respond", {"body": self.WORDS}, tok)
+        self.assertNotIn("answers_since", str(c.api("GET", "/api/@lamp")[1]))
+        self.assertIn("answers_since", str(c.api("GET", "/api/me", None, tok)[1]))
 
     # ---------- recovery codes ----------
     def code_on(self, body):
