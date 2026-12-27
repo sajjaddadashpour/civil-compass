@@ -187,12 +187,12 @@ def notice_date(ts):
     return f"{t.tm_mday:02d} {MONTHS[t.tm_mon - 1]} {t.tm_year}, {t.tm_hour:02d}:{t.tm_min:02d} UTC"
 
 
-def page(title, body, user=None, path="/", csrf="", notices=()):
+def page(title, body, user=None, path="/", csrf="", notices=(), news=""):
     links = "".join(
         f'<a href="{href}"{" aria-current=page" if path.startswith(href) else ""}>{label}</a>'
         for href, label in NAV)
     if user:
-        acct = (f'<a href="/path">My path</a><a href="/compass">My compass</a>'
+        acct = (f'<a href="/path"{f' class="news" title="{E(news)}"' if news else ""}>My path{f'<i aria-hidden="true"></i><span class="sr">: {E(news)}</span>' if news else ""}</a><a href="/compass">My compass</a>'
                 f'<a href="/@{E(user["handle"])}">{E(user["name"])}</a>'
                 f'<form method="post" action="/logout" class="inline">'
                 f'<input type="hidden" name="csrf" value="{E(csrf)}">'

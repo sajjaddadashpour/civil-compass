@@ -12,6 +12,7 @@ reflections, and answer hard questions with one considered answer each.
   A visitor can write first and join after: the draft stays in their own browser for two days (a
   `cc_draft_<question>` cookie, three at most, shown only to the account that wrote it), is never stored on the server, and is posted only when they press Post.
   *My path* lists the questions you answered and how many people answered after you.
+  Each reader can ask a writer one question about an answer, and the writer can reply once. There is no third turn.
 - **People**: travellers ordered by how much their constellation overlaps with yours.
 
 Built to be low-dopamine: no likes, no follower counts, no algorithmic feed, and a daily limit on
