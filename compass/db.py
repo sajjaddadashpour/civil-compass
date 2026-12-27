@@ -102,6 +102,19 @@ CREATE TABLE IF NOT EXISTS responses (
   updated_at INTEGER NOT NULL,
   UNIQUE (question_id, user_id)
 );
+-- One question from a reader about one answer, and the writer's one reply. Both are public. There is no third turn.
+CREATE TABLE IF NOT EXISTS asks (
+  id INTEGER PRIMARY KEY,
+  response_id INTEGER NOT NULL REFERENCES responses(id),
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  body TEXT NOT NULL,
+  reply TEXT,
+  hidden INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  replied_at INTEGER,
+  UNIQUE (response_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS asks_by_user ON asks (user_id, id);
 CREATE TABLE IF NOT EXISTS reports (
   id INTEGER PRIMARY KEY,
   reporter_id INTEGER NOT NULL REFERENCES users(id),

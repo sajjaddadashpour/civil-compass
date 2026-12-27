@@ -206,3 +206,10 @@ ul.lines li p { margin: .1rem 0; }
 .ways { margin: 0 0 1rem; padding-left: 1.1rem; color: var(--ink-2); }
 #answer .actions { margin-top: 0; align-items: center; }
 #answer textarea { width: 100%; }
+
+/* what a reader asked a writer, under the answer, and the writer's reply */
+.asked { margin: .9rem 0 0 .2rem; padding: .1rem 0 .1rem 1rem; border-left: 2px solid var(--line); }
+.asked .reply { margin-left: 1rem; }
+.ask { margin-top: .6rem; }
+.ask summary { cursor: pointer; }
+.ask textarea { width: 100%; }

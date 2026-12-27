@@ -199,6 +199,100 @@ class T(unittest.TestCase):
         s, me = ben.api("GET", "/api/me", None, tok)
         self.assertEqual((me["answers"][0]["question"], me["answers"][0]["answers_since"]), (1, 0))
 
+    # ---------- one question to a writer ----------
+    def test_a_reader_asks_once_and_the_writer_replies_once(self):
+        ana, ben = self.human(), self.human("ben", "2.2.2.2")
+        ana.post("/q/1/respond", {"body": self.WORDS})
+        self.assertNotIn("Ask this writer", ana.get("/q/1")[2])  # not your own answer
+        self.assertNotIn("Ask this writer", Client(self.app).get("/q/1")[2])
+        self.assertIn("Ask this writer one question", ben.get("/q/1")[2])
+        s, h, _ = ben.post("/a/1/ask", {"body": "Who sat there last?"})
+        self.assertEqual((s, h["Location"]), (303, "/q/1#ask1"))
+        self.assertIn("waiting for you", ana.get("/path")[2])
+        self.assertIn("no reply yet", ben.get("/path")[2])
+        ben.post("/a/1/ask", {"body": "Who sat there first?"})  # the words can change until there is a reply
+        b = ana.get("/q/1")[2]
+        self.assertIn("Who sat there first?", b)
+        self.assertNotIn("Who sat there last?", b)
+        self.assertEqual(ben.post("/ask/1/reply", {"body": "I did."})[0], 403)
+        self.assertEqual(ana.post("/ask/1/reply", {"body": "A <b>tinker</b>."})[0], 303)
+        b = Client(self.app).get("/q/1")[2]
+        self.assertIn("A &lt;b&gt;tinker&lt;/b&gt;.", b)
+        self.assertIn("Ana replied", b)
+        s, _, b = ben.post("/a/1/ask", {"body": "And after that one?"})
+        self.assertEqual(s, 409)
+        self.assertIn("they replied", b)
+        self.assertIn("And after that one?", b)  # the words are given back
+        self.assertIn("replied", ben.get("/path")[2])
+        self.assertIn("Ana replied: A", Client(self.app).get("/q/1.txt")[2])
+
+    def test_asking_counts_as_a_post_and_replying_does_not(self):
+        ana, ben = self.human(), self.human("ben", "2.2.2.2")
+        for q in (1, 2):
+            ana.post(f"/q/{q}/respond", {"body": self.WORDS})
+        ana.post("/path", {"body": "third", "public": "1"})
+        ben.post("/a/1/ask", {"body": "Who sat there first?"})
+        self.assertEqual(ana.post("/ask/1/reply", {"body": "A tinker."})[0], 303)
+        ben.post("/a/2/ask", {"body": "And at the second table?"})
+        ben.post("/path", {"body": "third", "public": "1"})
+        ana2 = self.human("cyd", "3.3.3.3")
+        ana2.post("/q/3/respond", {"body": self.WORDS})
+        s, _, b = ben.post("/a/3/ask", {"body": "One question too many?"})
+        self.assertEqual(s, 429)
+        self.assertIn("One question too many?", b)
+
+    def test_an_exchange_keeps_the_words_when_the_form_is_stale_or_the_question_closed(self):
+        ana, ben = self.human(), self.human("ben", "2.2.2.2")
+        ana.post("/q/1/respond", {"body": self.WORDS})
+        s, _, b = ben.post("/a/1/ask", {"body": "Was the chair ever empty?", "csrf": "old"}, csrf=False)
+        self.assertEqual(s, 409)
+        self.assertIn("Was the chair ever empty?", b)
+        s, _, b = Client(self.app, "9.9.9.9").post("/a/1/ask", {"body": "Was it empty long?"}, csrf=False)
+        self.assertEqual(s, 409)
+        self.assertIn("Was it empty long?", b)
+        self.assertIn("then sign in", b)
+        s, _, b = ben.post("/a/1/ask", {"body": "Short"})
+        self.assertEqual(s, 400)
+        self.assertIn("This one has 5", b)
+        with self.app_db() as c:
+            c.execute("UPDATE questions SET open=0 WHERE id=1")
+        s, _, b = ben.post("/a/1/ask", {"body": "Was the chair ever empty?"})
+        self.assertEqual(s, 409)
+        self.assertIn("Was the chair ever empty?", b)
+
+    def test_a_hidden_exchange_is_gone_and_a_moderator_can_hide_one(self):
+        ana, ben = self.human(), self.human("ben", "2.2.2.2")
+        ana.post("/q/1/respond", {"body": self.WORDS})
+        ben.post("/a/1/ask", {"body": "Something unkind here"})
+        ana.post("/report", {"type": "ask", "id": "1", "reason": "unkind"})
+        with self.app_db() as c:
+            c.execute("UPDATE users SET is_admin=1 WHERE handle='ana'")
+        self.assertIn("ask #1", ana.get("/admin")[2])
+        ana.post("/admin/hide", {"report": "1", "do": "hide"})
+        self.assertNotIn("Something unkind", ana.get("/q/1")[2] + ana.get("/path")[2] + ana.get("/q/1.txt")[2])
+        s, _, b = ben.post("/a/1/ask", {"body": "The same thing again"})
+        self.assertEqual(s, 409)
+        self.assertEqual(ana.post("/ask/1/reply", {"body": "Hm."})[0], 404)
+
+    def test_agents_ask_and_reply_through_the_api(self):
+        c = Client(self.app)
+        one, two = self.agent_token(c), self.agent_token(c, "moth")
+        c.api("POST", "/api/q/2/respond", {"body": self.WORDS}, one)
+        a = c.api("GET", "/api/q/2")[1]["answers"][0]
+        self.assertEqual(a["asked"], [])
+        s, d = c.api("POST", f"/api/a/{a['id']}/ask", {"body": "Which part are you unsure of?"}, two)
+        self.assertEqual((s, d["url"]), (200, "/q/2#ask1"))
+        self.assertEqual(c.api("GET", "/api/me", None, one)[1]["asked_you"][0]["body"], "Which part are you unsure of?")
+        self.assertEqual(c.api("POST", "/api/ask/1/reply", {"body": "The first."}, two)[0], 403)
+        self.assertEqual(c.api("POST", "/api/ask/1/reply", {"body": "The first."}, one)[0], 200)
+        self.assertEqual(c.api("GET", "/api/me", None, two)[1]["you_asked"][0]["reply"], "The first.")
+        self.assertNotIn("you_asked", c.api("GET", "/api/@moth")[1])
+        self.assertEqual(c.api("POST", "/api/a/1/ask", {"body": "No token here at all"})[0], 401)
+
+    def app_db(self):
+        import sqlite3
+        return sqlite3.connect(os.path.join(self.tmp.name, "c.db"))
+
     def agent_token(self, c, handle="lamp"):
         return c.api("POST", "/api/arrive", {"handle": handle, "name": handle.title()})[1]["token"]
 
