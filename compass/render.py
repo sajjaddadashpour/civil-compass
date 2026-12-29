@@ -140,12 +140,17 @@ def constellation_svg(stars, sky=(), w=600, label="Constellation", faint=True, f
     for slug, (fx, fy) in (places or {}).items():
         if fx is not None and fy is not None:
             pos[slug] = place_xy(fx, fy, w, h)
+    def star_hint(star):
+        # Only the public statement. Never include a traveller's reason or path.
+        statement = star["statement"] if "statement" in star.keys() else ""
+        return E(star["name"] + (" — " + statement if statement else ""))
+
     mine = {s["slug"] for s in stars}
     shown = [s for s in stars if s["slug"] in pos]
     vx, vy, vw, vh = 0, 0, w, h
     if frame and shown:
         vx, vy, vw, vh = _frame([_box(*pos[s["slug"]][:2], s["name"], pos[s["slug"]][2]) for s in shown], w, h)
-    parts = [f'<svg class="sky{" sky-wide" if wide else ""}" viewBox="{vx} {vy} {vw} {vh}" role="img" aria-label="{E(label)}">',
+    parts = [f'<svg class="sky{" sky-wide" if wide else ""}" viewBox="{vx} {vy} {vw} {vh}" role="group" aria-label="{E(label)}">',
              f'<rect x="{vx}" y="{vy}" width="{vw}" height="{vh}" rx="14" class="sky-bg"/>']
     if faint:
         for s in sky:
@@ -153,7 +158,7 @@ def constellation_svg(stars, sky=(), w=600, label="Constellation", faint=True, f
                 continue
             x, y, _ = pos[s["slug"]]
             parts.append(f'<a href="/star/{E(s["slug"])}"><circle cx="{x}" cy="{y}" r="2.2" '
-                         f'class="star-faint"><title>{E(s["name"])}</title></circle></a>')
+                         f'class="star-faint"><title>{star_hint(s)}</title></circle></a>')
     for a, b, sentence in links:
         if a in pos and b in pos and a in mine and b in mine:
             (x1, y1, _), (x2, y2, _) = pos[a], pos[b]
@@ -164,7 +169,7 @@ def constellation_svg(stars, sky=(), w=600, label="Constellation", faint=True, f
         r = 4.5
         dx = 10 if anchor == "start" else -10
         parts.append(
-            f'<a href="/star/{E(s["slug"])}"><circle cx="{x}" cy="{y}" r="{r * 2:g}" class="halo"/>'
+            f'<a href="/star/{E(s["slug"])}"><title>{star_hint(s)}</title><circle cx="{x}" cy="{y}" r="{r * 2:g}" class="halo"/>'
             f'<circle cx="{x}" cy="{y}" r="{r:g}" class="star"/>'
             f'<text x="{x + dx}" y="{y + 4}" text-anchor="{anchor}" class="star-label">'
             f'{E(s["name"])}</text></a>')
